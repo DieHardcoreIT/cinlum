@@ -67,16 +67,16 @@ fn initialized_cinlum_data_wins_without_overwriting_legacy_data() {
     let data = tempdir().unwrap();
     let current = data.path().join("Cinlum");
     let legacy = data.path().join("Plezy");
+    let resolve = || {
+        std::path::PathBuf::from(storage::resolve_apple_data_directory(
+            data.path().to_string_lossy().into_owned(),
+        ))
+    };
+    assert_eq!(resolve(), current);
     let _old_store = Storage::open(legacy.join("plezy.sqlite3")).unwrap();
-    assert_eq!(
-        storage::compatible_data_directory(current.clone(), legacy.clone()),
-        legacy
-    );
+    assert_eq!(resolve(), legacy);
     let _new_store = Storage::open(current.join("cinlum.sqlite3")).unwrap();
-    assert_eq!(
-        storage::compatible_data_directory(current.clone(), legacy.clone()),
-        current
-    );
+    assert_eq!(resolve(), current);
     assert!(legacy.join("plezy.sqlite3").is_file());
 }
 

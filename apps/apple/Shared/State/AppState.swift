@@ -12,16 +12,7 @@ enum CinlumStorage {
         #else
         let root = URL.applicationSupportDirectory
         #endif
-        let current = root.appendingPathComponent("Cinlum", isDirectory: true)
-        let legacy = root.appendingPathComponent("Plezy", isDirectory: true)
-        let hasDatabase: (URL) -> Bool = { directory in
-            ["cinlum.sqlite3", "plezy.sqlite3"].contains {
-                FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
-            }
-        }
-        // Only reuse data that is already accessible in this app's sandbox.
-        // A new bundle identifier cannot access another installed app's container.
-        return !hasDatabase(current) && hasDatabase(legacy) ? legacy : current
+        return URL(fileURLWithPath: resolveAppleDataDirectory(root: root.path), isDirectory: true)
     }
 }
 

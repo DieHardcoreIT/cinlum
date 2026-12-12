@@ -66,15 +66,15 @@ pub fn resolve_data_dir() -> PathBuf {
     {
         if let Some(home) = std::env::var_os("HOME") {
             let support = PathBuf::from(home).join("Library/Application Support");
-            return cinlum_core::storage::compatible_data_directory(
-                support.join("Cinlum"),
-                support.join("Plezy"),
-            );
+            return cinlum_core::storage::apple_data_directory(&support);
         }
     }
     if let Some(proj) = directories::ProjectDirs::from("com", "cinlum", "Cinlum") {
         let current = proj.data_local_dir().to_path_buf();
-        if let Some(legacy) = directories::ProjectDirs::from("com", "plezy", "Plezy") {
+        use cinlum_core::storage::{LEGACY_APP_NAME, LEGACY_ORGANIZATION};
+        if let Some(legacy) =
+            directories::ProjectDirs::from("com", LEGACY_ORGANIZATION, LEGACY_APP_NAME)
+        {
             return cinlum_core::storage::compatible_data_directory(
                 current,
                 legacy.data_local_dir().to_path_buf(),

@@ -17,6 +17,21 @@ type StoredProfileRow = (
 /// Queue ID, server ID, item ID, playback position and watched state.
 pub type OfflineWatchEntry = (i64, String, String, i64, bool);
 
+pub const LEGACY_APP_NAME: &str = "Plezy";
+pub const LEGACY_ORGANIZATION: &str = "plezy";
+
+/// Apple platforms supply their own accessible Application Support or Caches root.
+pub fn apple_data_directory(root: &Path) -> PathBuf {
+    compatible_data_directory(root.join("Cinlum"), root.join(LEGACY_APP_NAME))
+}
+
+#[uniffi::export]
+pub fn resolve_apple_data_directory(root: String) -> String {
+    apple_data_directory(Path::new(&root))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Existing installations keep their database in place, including SQLite's WAL.
 /// New installations use the Cinlum name; no user data is copied or overwritten.
 pub fn database_path(directory: &Path) -> PathBuf {
