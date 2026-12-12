@@ -595,9 +595,7 @@ pub struct WatchTogetherRoomState {
     pub current_year: Option<i32>,
     pub current_duration_ms: i64,
     pub current_external_ids: Option<ExternalIds>,
-    #[serde(alias = "plezy_server_id")]
     pub cinlum_server_id: Option<String>,
-    #[serde(alias = "plezy_item_id")]
     pub cinlum_item_id: Option<String>,
     pub is_playing: bool,
     pub position_ms: i64,

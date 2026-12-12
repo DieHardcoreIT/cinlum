@@ -17,12 +17,9 @@ type StoredProfileRow = (
 /// Queue ID, server ID, item ID, playback position and watched state.
 pub type OfflineWatchEntry = (i64, String, String, i64, bool);
 
-pub const LEGACY_APP_NAME: &str = "Plezy";
-pub const LEGACY_ORGANIZATION: &str = "plezy";
-
 /// Apple platforms supply their own accessible Application Support or Caches root.
 pub fn apple_data_directory(root: &Path) -> PathBuf {
-    compatible_data_directory(root.join("Cinlum"), root.join(LEGACY_APP_NAME))
+    root.join("Cinlum")
 }
 
 #[uniffi::export]
@@ -32,25 +29,8 @@ pub fn resolve_apple_data_directory(root: String) -> String {
         .into_owned()
 }
 
-/// Existing installations keep their database in place, including SQLite's WAL.
-/// New installations use the Cinlum name; no user data is copied or overwritten.
 pub fn database_path(directory: &Path) -> PathBuf {
-    let current = directory.join("cinlum.sqlite3");
-    let legacy = directory.join("plezy.sqlite3");
-    if !current.is_file() && legacy.is_file() {
-        legacy
-    } else {
-        current
-    }
-}
-
-/// Prefer an initialized Cinlum directory, otherwise reuse accessible legacy data.
-pub fn compatible_data_directory(current: PathBuf, legacy: PathBuf) -> PathBuf {
-    if !database_path(&current).is_file() && database_path(&legacy).is_file() {
-        legacy
-    } else {
-        current
-    }
+    directory.join("cinlum.sqlite3")
 }
 
 pub struct Storage {
@@ -361,7 +341,7 @@ impl Storage {
 
         if let Some(expected_hash) = &pin_hash {
             match pin {
-                Some(supplied) if pin_matches(supplied, expected_hash) => {}
+                Some(supplied) if &hash_pin(supplied) == expected_hash => {}
                 _ => {
                     return Err(CinlumError::Auth {
                         message: "Invalid or missing profile PIN".into(),
@@ -1108,24 +1088,13 @@ impl Storage {
     }
 }
 
-fn pin_digest(domain: &[u8], pin: &str) -> String {
+fn hash_pin(pin: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(domain);
+    hasher.update(b"cinlum-pin-v1:");
     hasher.update(pin.as_bytes());
-    crate::encoding::hex_lower(&hasher.finalize())
-}
-
-fn hash_pin(pin: &str) -> String {
-    format!("cinlum-v1:{}", pin_digest(b"cinlum-pin-v1:", pin))
-}
-
-fn pin_matches(pin: &str, stored: &str) -> bool {
-    // Older releases stored a bare digest. Keep shared databases readable
-    // by the original app by leaving existing hashes untouched on unlock.
-    if stored.starts_with("cinlum-v1:") {
-        hash_pin(pin) == stored
-    } else {
-        pin_digest(b"plezy-pin-v3:", pin) == stored
-    }
+    format!(
+        "cinlum-v1:{}",
+        crate::encoding::hex_lower(&hasher.finalize())
+    )
 }

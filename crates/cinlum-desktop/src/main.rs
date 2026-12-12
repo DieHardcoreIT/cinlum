@@ -70,17 +70,7 @@ pub fn resolve_data_dir() -> PathBuf {
         }
     }
     if let Some(proj) = directories::ProjectDirs::from("com", "cinlum", "Cinlum") {
-        let current = proj.data_local_dir().to_path_buf();
-        use cinlum_core::storage::{LEGACY_APP_NAME, LEGACY_ORGANIZATION};
-        if let Some(legacy) =
-            directories::ProjectDirs::from("com", LEGACY_ORGANIZATION, LEGACY_APP_NAME)
-        {
-            return cinlum_core::storage::compatible_data_directory(
-                current,
-                legacy.data_local_dir().to_path_buf(),
-            );
-        }
-        return current;
+        return proj.data_local_dir().to_path_buf();
     }
     std::env::temp_dir().join("cinlum")
 }

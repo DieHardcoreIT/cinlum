@@ -989,8 +989,7 @@ fn build_state_from_room(
             imdb: ids["imdb"].as_str().map(|s| s.to_string()),
             plex_guid: None,
         };
-        // Read older peers' extension fields while advertising our own namespace.
-        let cinlum_ext = m["ext"].get("com.cinlum").unwrap_or(&m["ext"]["app.plezy"]);
+        let cinlum_ext = &m["ext"]["com.cinlum"];
         (
             m["title"].as_str().map(|s| s.to_string()),
             m["year"].as_i64().map(|y| y as i32),
@@ -1044,8 +1043,8 @@ mod lifecycle_tests {
     use super::*;
 
     #[test]
-    fn both_cinlum_and_legacy_peer_extensions_resolve_media() {
-        for namespace in ["com.cinlum", "app.plezy"] {
+    fn only_cinlum_extensions_resolve_local_media() {
+        for (namespace, recognized) in [("com.cinlum", true), ("org.example", false)] {
             let media = json!({"title": "Fixture", "ext": {
                 namespace: {"server": "saved-server", "item": "saved-item"}
             }});
@@ -1060,8 +1059,14 @@ mod lifecycle_tests {
                 None,
                 None,
             );
-            assert_eq!(state.cinlum_server_id.as_deref(), Some("saved-server"));
-            assert_eq!(state.cinlum_item_id.as_deref(), Some("saved-item"));
+            assert_eq!(
+                state.cinlum_server_id.as_deref(),
+                recognized.then_some("saved-server")
+            );
+            assert_eq!(
+                state.cinlum_item_id.as_deref(),
+                recognized.then_some("saved-item")
+            );
         }
         assert!(CLIENT_TAG.starts_with("Cinlum/"));
     }
