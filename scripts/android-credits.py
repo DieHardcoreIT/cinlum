@@ -89,7 +89,9 @@ def generate(raw):
         for index, pom_path in enumerate(package["poms"]):
             data = Path(pom_path).read_bytes()
             tree = ET.fromstring(data)
-            path = prefix / ("pom.xml" if index == 0 else f"parent-{index}.pom.xml")
+            # Preserve exact upstream declarations as documentation, not as
+            # extra build projects for GitHub's dependency-manifest scanner.
+            path = prefix / ("pom.xml.txt" if index == 0 else f"parent-{index}.pom.xml.txt")
             generated[path] = data
             metadata_files.append({"path": path.as_posix(), "sha256": sha256(data)})
             homepage = homepage or tree.findtext("p:url", namespaces=NAMESPACE)

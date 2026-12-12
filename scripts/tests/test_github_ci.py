@@ -18,6 +18,42 @@ def load(name):
 
 RESULTS = load("github-test-results")
 SIMULATOR = load("github-simulator")
+ANDROID_AUDIT = load("github-android-audit")
+
+
+class AndroidAudit(unittest.TestCase):
+    inventory = {"format_version": 1, "packages": [
+        {"group": "example", "name": "fixture", "version": "1.2.3", "id": "example:fixture:1.2.3"}
+    ]}
+
+    def test_requires_an_exact_nonempty_inventory(self):
+        for invalid in [{}, {"format_version": 1, "packages": []},
+                        {"format_version": 1, "packages": [{"group": "example"}]}]:
+            with self.assertRaises(ValueError):
+                ANDROID_AUDIT.coordinates(invalid)
+        identifiers, queries = ANDROID_AUDIT.coordinates(self.inventory)
+        self.assertEqual(identifiers, ["example:fixture:1.2.3"])
+        self.assertEqual(queries, [{"package": {"ecosystem": "Maven", "name": "example:fixture"},
+                                    "version": "1.2.3"}])
+
+    def test_rejects_missing_or_error_results(self):
+        for response in [{}, {"results": []}, {"results": [{"error": "unavailable"}]},
+                         {"results": [{"vulns": [{}]}]}]:
+            with self.assertRaises(ValueError):
+                ANDROID_AUDIT.audit(self.inventory, lambda _: response)
+        self.assertEqual(ANDROID_AUDIT.audit(self.inventory, lambda _: {"results": [{}]}),
+                         {"example:fixture:1.2.3": set()})
+
+    def test_preserves_advisories_across_pagination(self):
+        requests = []
+        def query(queries):
+            requests.append(queries)
+            if len(requests) == 1:
+                return {"results": [{"vulns": [{"id": "FIXTURE-1"}], "next_page_token": "next"}]}
+            return {"results": [{"vulns": [{"id": "FIXTURE-2"}]}]}
+        self.assertEqual(ANDROID_AUDIT.audit(self.inventory, query),
+                         {"example:fixture:1.2.3": {"FIXTURE-1", "FIXTURE-2"}})
+        self.assertEqual(requests[1][0]["page_token"], "next")
 
 
 class TestResults(unittest.TestCase):

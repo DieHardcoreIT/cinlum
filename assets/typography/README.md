@@ -1,4 +1,4 @@
-# Plezy typography
+# Cinlum typography
 
 macOS, iOS, iPadOS and tvOS use Apple's native system face. Linux and
 Windows embed Inter through GPUI. Android reads these same resources

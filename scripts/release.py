@@ -219,6 +219,10 @@ def source_archive(root: Path = ROOT) -> Path:
         (source / ".cargo/config.toml").write_text(
             "# Vendored sources for this exact release; no Git history or credentials.\n" + config
         )
+        # Verify the distributed source itself, with no global registry/Git cache.
+        # This also proves notice generation works with Cargo's vendor layout.
+        source_env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_HOME=str(temp / "cargo-home"))
+        run([sys.executable, "scripts/credits.py", "--check"], source, env=source_env)
         write_identity(source, data)
         (source / "REBUILD.txt").write_text(
             "See docs/BUILDING.md for native SDK/runtime prerequisites.\n"

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -38,7 +39,7 @@ elif name == "sw_vers":
     print(os.environ.get("FIXTURE_OS_BUILD", "26A428"))
 elif name == "cargo":
     if args and args[0] == "metadata":
-        print(json.dumps({"workspace_members": [], "packages": [{"id": "velorra@0.3.0", "name": "velorra", "version": "0.3.0", "license": "MIT", "source": "registry+fixture", "manifest_path": os.environ["FIXTURE_VELORRA_MANIFEST"]}]}))
+        print(json.dumps({"workspace_members": [], "packages": [{"id": "velorra@0.3.0", "name": "velorra", "version": "0.3.0", "license": "MIT", "source": os.environ["FIXTURE_VELORRA_SOURCE"], "manifest_path": os.environ["FIXTURE_VELORRA_MANIFEST"]}]}))
     sys.exit(int(os.environ.get("FIXTURE_CARGO_FAILURE", "0")))
 elif name == "codesign":
     pass
@@ -108,6 +109,7 @@ class DesktopPackagingTests(unittest.TestCase):
         shutil.copy2(self.helper, project / "scripts/lib/build-support.sh")
         shutil.copy2(SCANNER_PATH, project / "scripts/lib/verify-no-debug-bridge.py")
         shutil.copy2(ROOT / "scripts/credits.py", project / "scripts/credits.py")
+        shutil.copy2(ROOT / "Cargo.lock", project / "Cargo.lock")
         (project / "licenses").mkdir()
         (project / "licenses/credits-header.md").write_text("# Fixture credits\n")
         (project / "licenses/upstream-sources.json").write_text("[]\n")
@@ -128,7 +130,9 @@ class DesktopPackagingTests(unittest.TestCase):
         (dependency / "Cargo.toml").write_text('[package]\nname = "velorra"\nversion = "0.3.0"\n')
         for name in ("LICENSE", "COPYRIGHT", "THIRD_PARTY_NOTICES.md", "licenses/nested/component.txt"):
             (dependency / name).write_text(f"Resolved dependency notice: {name}\n")
-        env = dict(self.env, FIXTURE_OS=operating_system, CINLUM_CARGO_PROFILE="ci", CARGO_TARGET_DIR=str(project / "target"), FIXTURE_VELORRA_MANIFEST=str(dependency / "Cargo.toml"))
+        locked = tomllib.loads((project / "Cargo.lock").read_text())
+        velorra_source = next(p["source"] for p in locked["package"] if p["name"] == "velorra")
+        env = dict(self.env, FIXTURE_OS=operating_system, CINLUM_CARGO_PROFILE="ci", CARGO_TARGET_DIR=str(project / "target"), FIXTURE_VELORRA_MANIFEST=str(dependency / "Cargo.toml"), FIXTURE_VELORRA_SOURCE=velorra_source)
         subprocess.run([sys.executable, str(project / "scripts/credits.py"), "--write"],
                        env=env, check=True, capture_output=True, text=True)
         self.calls_file.unlink(missing_ok=True)

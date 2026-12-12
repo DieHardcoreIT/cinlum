@@ -12,7 +12,7 @@ Cinlum uses standard GitHub-hosted runners and explicit operating-system labels.
 | Apple devices | iOS and tvOS ARM64 | Unsigned device-architecture compilation |
 | Android host/build | Linux, JDK 17, SDK 36, NDK 28 | JNI/JVM tests, debug/release lint, both release ABIs, resolved dependency-credit consistency |
 | Android emulator | API 26 and API 36, x86_64 | Installed-app UI and native SQLite persistence tests |
-| Dependency security | RustSec, GitHub dependency review | Known lockfile vulnerabilities and dependency changes |
+| Dependency security | RustSec, OSV, GitHub dependency review | Cargo and resolved Android Maven vulnerabilities, plus pull-request dependency changes |
 | Secret scan | Gitleaks | Accidental credentials in the public Git history |
 
 An aggregate **All supported platforms passed** check fails if a required job fails, is cancelled, or does not run. Simulator/JUnit helpers additionally reject zero-test results. A compile-only job is labeled as such.
@@ -29,7 +29,11 @@ No hosted runner tests a physical iPhone, hardware HDR behavior, every codec/fil
 
 Rust is pinned in rust-toolchain.toml. Cargo uses Cargo.lock with --locked. Android uses its checked-in wrapper, pinned SDK/NDK settings, and committed Gradle dependency locks. Apple package references use immutable revisions. Action references use full commit SHAs.
 
-Known vulnerable dependencies fail the Rust audit. Unmaintained-package advisories are reported separately because a warning is not the same as a demonstrated vulnerability; changes should be reviewed upstream and tracked without silently suppressing the advisory.
+Known vulnerable dependencies fail the Rust or Android advisory audit. The Android audit sends only the exact public Maven package coordinates and versions in `licenses/android-dependencies.json` to the [OSV API](https://google.github.io/osv.dev/post-v1-querybatch/). It covers release and test dependencies. The Android build independently resolves Gradle's locked graph and rejects inventory drift, so changing a dependency requires updating its credits and security inventory together. API errors, incomplete results, and invalid responses fail the audit after bounded retries.
+
+Archived upstream POMs are stored as `.xml.txt` provenance documents with their original bytes and hashes. They are not independent build manifests; the resolved Gradle inventory supplies the versions checked for Android vulnerabilities.
+
+Unmaintained Rust-package advisories remain visible separately from vulnerability failures. Changes should be reviewed upstream and tracked without silently suppressing the advisory. The security workflow also runs weekly so new advisories are checked against the existing locked dependencies.
 
 The secret scanner's only initial exception is an exact deterministic SHA-256 cache-key fixture. It does not exclude application source or broad categories of credentials.
 

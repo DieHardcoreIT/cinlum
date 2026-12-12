@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 LICENSES = ROOT / "licenses"
@@ -68,6 +69,14 @@ def read_overrides():
 
 def generate():
     verify_static_inputs()
+    # Cargo's registry cache and cargo vendor expose different metadata files.
+    # The lockfile is the same in a checkout and its matching source archive.
+    with (ROOT / "Cargo.lock").open("rb") as handle:
+        locked = tomllib.load(handle)
+    checksums = {
+        (package["name"], package["version"], package.get("source")): package.get("checksum")
+        for package in locked["package"]
+    }
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT, text=True
     ))
@@ -95,8 +104,10 @@ def generate():
             notice_paths.append({"path": path.as_posix(), "sha256": sha256(content)})
         for item in external_notices:
             notice_paths.append({"path": item["path"], "sha256": item["sha256"], "source": item["source"]})
-        checksum_file = package_root / ".cargo-checksum.json"
-        checksum = json.loads(checksum_file.read_text()).get("package") if checksum_file.exists() else None
+        key = (package["name"], package["version"], package["source"])
+        if key not in checksums:
+            raise ValueError(f"Resolved dependency is missing from Cargo.lock: {ident}")
+        checksum = checksums[key]
         packages.append({
             "name": package["name"], "version": package["version"],
             "license": package["license"], "authors": package.get("authors", []),

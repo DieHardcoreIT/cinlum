@@ -9,10 +9,10 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.jspecify</groupId>
   <artifactId>jspecify</artifactId>
-  <version>1.0.0</version>
+  <version>1.0.1</version>
   <name>JSpecify annotations</name>
   <description>An artifact of well-named and well-specified annotations to power static analysis checks</description>
-  <url>http://jspecify.org/</url>
+  <url>https://jspecify.dev/</url>
   <licenses>
     <license>
       <name>The Apache License, Version 2.0</name>
@@ -24,6 +24,20 @@
       <id>kevinb9n</id>
       <name>Kevin Bourrillion</name>
       <email>kevinb9n@gmail.com</email>
+    </developer>
+    <developer>
+      <id>netdpb</id>
+      <name>David P. Baker</name>
+      <email>dpb@google.com</email>
+      <organization>Google</organization>
+      <timezone>America/New_York</timezone>
+    </developer>
+    <developer>
+      <id>cpovirk</id>
+      <name>Chris Povirk</name>
+      <email>cpovirk@google.com</email>
+      <organization>Google</organization>
+      <timezone>America/New_York</timezone>
     </developer>
   </developers>
   <scm>

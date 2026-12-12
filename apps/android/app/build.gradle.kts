@@ -89,6 +89,11 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
     implementation("androidx.media3:media3-ui:1.8.0")
+    constraints {
+        implementation("com.google.guava:guava:33.7.2-android") {
+            because("Fix GHSA-xxph-c9ww-hj94 in Media3's transitive Guava dependency")
+        }
+    }
     testImplementation("junit:junit:4.13.2")
     testRuntimeOnly("net.java.dev.jna:jna:5.17.0@jar")
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.10.01"))

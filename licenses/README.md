@@ -15,6 +15,12 @@ they came from. It does not relicense dependencies under Cinlum's GPL license.
 4. Run both commands with `--check`. CI performs these checks independently.
 
 `rust/` and `android/` are generated from the exact resolved package archives.
+Rust archive checksums come from `Cargo.lock`, so a registry-cache checkout and
+the corresponding vendored source archive produce the same inventory. Archived
+Android POMs retain their original bytes with a `.xml.txt` suffix: they document
+upstream attribution and are not independently buildable Maven projects. The
+actual resolved Android dependency graph remains locked in Gradle and reviewed
+by CI, including dependency-security checks.
 Do not edit copied license texts. `upstream/` and `android-upstream/` preserve
 omitted upstream material with source URLs and SHA-256 hashes. A standard license
 reference is explicitly marked as such when an older upstream distribution has

@@ -1028,8 +1028,8 @@ POM license declarations and embedded JAR/AAR notices are preserved under `licen
 | `androidx.versionedparcelable:versionedparcelable` | 1.1.1 | The Apache Software License, Version 2.0 | runtime |
 | `com.google.accompanist:accompanist-drawablepainter` | 0.32.0 | The Apache Software License, Version 2.0 | runtime |
 | `com.google.code.findbugs:jsr305` | 2.0.2 | The Apache Software License, Version 2.0 | tests |
-| `com.google.guava:failureaccess` | 1.0.2 | The Apache Software License, Version 2.0 | runtime |
-| `com.google.guava:guava` | 33.3.1-android | Apache License, Version 2.0 | runtime |
+| `com.google.guava:failureaccess` | 1.0.3 | Apache License, Version 2.0 | runtime |
+| `com.google.guava:guava` | 33.7.2-android | Apache License, Version 2.0 | runtime |
 | `com.google.guava:listenablefuture` | 9999.0-empty-to-avoid-conflict-with-guava | The Apache Software License, Version 2.0 | runtime |
 | `com.squareup:javawriter` | 2.1.1 | Apache 2.0 | tests |
 | `com.squareup.okhttp3:okhttp` | 4.12.0 | The Apache Software License, Version 2.0 | runtime |
@@ -1060,7 +1060,7 @@ POM license declarations and embedded JAR/AAR notices are preserved under `licen
 | `org.jetbrains.kotlinx:kotlinx-serialization-bom` | 1.7.3 | The Apache Software License, Version 2.0 | runtime |
 | `org.jetbrains.kotlinx:kotlinx-serialization-core` | 1.7.3 | The Apache Software License, Version 2.0 | runtime |
 | `org.jetbrains.kotlinx:kotlinx-serialization-core-jvm` | 1.7.3 | The Apache Software License, Version 2.0 | runtime |
-| `org.jspecify:jspecify` | 1.0.0 | The Apache License, Version 2.0 | runtime |
+| `org.jspecify:jspecify` | 1.0.1 | The Apache License, Version 2.0 | runtime |
 | `org.rustls:rustls-platform-verifier` | 0.2.0 | MIT; Apache-2.0 | runtime |
 
 </details>

@@ -33,6 +33,21 @@ jobs:
       - name: Check advisories for the exact lockfile
         run: cargo audit
 
+  android-advisories:
+    name: Audit resolved Android dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Query OSV for the exact locked Maven coordinates
+        run: python3 scripts/ci/github-android-audit.py
+
   dependency-review:
     name: Review dependency changes
     if: github.event_name == 'pull_request'
