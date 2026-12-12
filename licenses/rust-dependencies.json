@@ -13215,7 +13215,7 @@
         },
         {
           "path": "licenses/rust/velorra-0.3.0/THIRD_PARTY_NOTICES.md",
-          "sha256": "33f7190ca89bed54a6c3a004a634a7629b84044e0e5d2beff1ac668131c3109a"
+          "sha256": "53962a229e37b70251fa94d43417cbdeaec86a8a1994e026ddefcf627e437c49"
         },
         {
           "path": "licenses/rust/velorra-0.3.0/licenses/GPUI-LICENSE-APACHE",
@@ -13227,7 +13227,7 @@
         }
       ],
       "repository": "https://github.com/Dwayne1337/velorra",
-      "source": "git+https://github.com/Dwayne1337/velorra?rev=243cfbaea38d70b8ab20481ea56384390fcdf6f3#243cfbaea38d70b8ab20481ea56384390fcdf6f3",
+      "source": "git+https://github.com/Dwayne1337/velorra?rev=1a06efdd1860acee8e1fd7c43391dc7678de2173#1a06efdd1860acee8e1fd7c43391dc7678de2173",
       "source_checksum": null,
       "version": "0.3.0"
     },

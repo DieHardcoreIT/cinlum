@@ -6,15 +6,9 @@ Third-party components retain the licenses and copyright notices identified belo
 
 ## Project origins and earlier releases
 
-Velorra was previously developed by Dwayne1337 as `gpui-kit`. Its initial toolkit
-was extracted from the Rust desktop implementation in
-[Dwayne1337/plezy](https://github.com/Dwayne1337/plezy) on 9 December 2026. The
-extraction is recorded in Plezy commit
-[`bcf0787831081a73c38b22a63cb89b516565db6a`](https://github.com/Dwayne1337/plezy/commit/bcf0787831081a73c38b22a63cb89b516565db6a).
-The Plezy project originated with
-[edde746/plezy](https://github.com/edde746/plezy), whose code is distributed under
-GPL-3.0. These references acknowledge the project's history; they do not imply
-endorsement or grant rights to the Plezy name or logos.
+Dwayne1337 developed the toolkit as `gpui-kit` and extracted it from a Rust
+desktop client on 9 December 2026. The client was derived from GPLv3 code by
+[edde746](https://github.com/edde746) and contributors.
 
 The earlier toolkit manifest declared `MIT OR Apache-2.0`. Velorra 0.3.0 adopts
 GPL-3.0-only for the project author's contributions in this release. Any valid

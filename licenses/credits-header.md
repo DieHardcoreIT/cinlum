@@ -21,7 +21,7 @@ the upstream source history.
 | --- | --- | --- |
 | [Rust](https://www.rust-lang.org/) and [Cargo](https://doc.rust-lang.org/cargo/) | Shared engine and desktop implementation; build and dependency tooling | MIT / Apache-2.0; individual standard-library notices remain applicable |
 | [GPUI / Zed](https://github.com/zed-industries/zed/tree/344bcda06a42124147911e689684d48a8853ef6b/crates/gpui) | Native desktop rendering, text, windows, and input | Apache-2.0; `gpui-pre` snapshot packages 0.3.16 |
-| [Velorra](https://github.com/Dwayne1337/velorra/tree/243cfbaea38d70b8ab20481ea56384390fcdf6f3) | Shared desktop UI components | GPL-3.0-only, with preserved GPUI, Lucide, and Feather notices |
+| [Velorra](https://github.com/Dwayne1337/velorra/tree/1a06efdd1860acee8e1fd7c43391dc7678de2173) | Shared desktop UI components | GPL-3.0-only, with preserved GPUI, Lucide, and Feather notices |
 | [UniFFI](https://github.com/mozilla/uniffi-rs) | Rust bindings for Swift and Kotlin | MPL-2.0 |
 | [Tokio](https://tokio.rs/), [Reqwest](https://github.com/seanmonstar/reqwest), [Rustls](https://rustls.dev/) | Asynchronous work, HTTP, and TLS | See the exact package licenses below |
 | [Serde](https://serde.rs/) and [SQLite](https://sqlite.org/) / [Rusqlite](https://github.com/rusqlite/rusqlite) | Serialization and local storage | MIT / Apache-2.0 bindings; SQLite is public domain |
