@@ -3,6 +3,7 @@ use crate::error::{CinlumError, Result};
 use crate::models::*;
 use reqwest::{Client, header};
 use serde_json::Value;
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 const PLEX_PRODUCT: &str = "Cinlum";
@@ -182,7 +183,10 @@ impl PlexClient {
                 }
 
                 if !urls.is_empty() {
-                    let best_url = self.pick_fastest_url(&urls, &token).await;
+                    let best_url = self
+                        .probe_urls(&urls, &machine_id)
+                        .await
+                        .unwrap_or_else(|| urls[0].clone());
                     let alternate_urls = urls.into_iter().filter(|u| u != &best_url).collect();
                     servers.push(ServerConnection {
                         id: format!("plex-{}", machine_id),
@@ -203,35 +207,17 @@ impl PlexClient {
         Ok(servers)
     }
 
-    async fn pick_fastest_url(&self, urls: &[String], token: &str) -> String {
-        self.probe_urls(urls, token)
-            .await
-            .unwrap_or_else(|| urls.first().cloned().unwrap_or_default())
-    }
-
-    async fn probe_urls(&self, urls: &[String], _token: &str) -> Option<String> {
+    async fn probe_urls(&self, urls: &[String], machine_id: &str) -> Option<String> {
         use futures_util::{StreamExt, stream};
-        // Poll probes within the calling future. Detached Tokio tasks can stall
-        // when this future is driven through UniFFI's foreign-runtime adapter.
-        let candidates: Vec<_> = urls
-            .iter()
-            .take(8)
-            .map(|url| (url.clone(), self.http.clone(), self.base_headers(None)))
-            .collect();
-        let probes = stream::iter(candidates)
-            .map(|(url, http, headers)| async move {
-                let response = http
-                    .get(format!("{}/identity", url.trim_end_matches('/')))
-                    .headers(headers)
-                    .timeout(Duration::from_secs(3))
-                    .send()
-                    .await;
-                response
-                    .ok()
-                    .filter(|r| r.status().is_success())
-                    .map(|_| url)
+
+        // Poll concurrently but consume results in route order. A fast public
+        // /identity response must not win while a LAN probe is still pending.
+        let probes = stream::iter(plex_routes(urls.iter().map(String::as_str)))
+            .map(|(_, route, derived)| async move {
+                let expected = derived.then_some(machine_id);
+                self.probe_identity(&route, expected).await.then_some(route)
             })
-            .buffer_unordered(8);
+            .buffered(8);
         futures_util::pin_mut!(probes);
         while let Some(result) = probes.next().await {
             if result.is_some() {
@@ -239,6 +225,35 @@ impl PlexClient {
             }
         }
         None
+    }
+
+    async fn probe_identity(&self, route: &str, expected: Option<&str>) -> bool {
+        if expected == Some("") {
+            return false;
+        }
+        let url = format!("{route}/identity");
+        let Ok(response) = self
+            .http
+            .get(&url)
+            .headers(self.base_headers(None))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let Some(machine_id) = expected else {
+            return true;
+        };
+        // A numeric fallback came from the advertised Plex hostname. Confirm
+        // the local endpoint belongs to this server before using its token.
+        response.url().as_str() == url
+            && response.json::<Value>().await.is_ok_and(|identity| {
+                identity["MediaContainer"]["machineIdentifier"].as_str() == Some(machine_id)
+            })
     }
 
     pub async fn get_home_users(&self, auth_token: &str) -> Result<Vec<UserProfile>> {
@@ -484,7 +499,7 @@ impl PlexClient {
                 .filter(|u| **u != server.base_url)
                 .cloned(),
         );
-        let result = self.probe_urls(&urls, &server.access_token).await;
+        let result = self.probe_urls(&urls, &server.machine_id).await;
         *connection = Some((Instant::now(), result.clone()));
         result
     }
@@ -1110,6 +1125,83 @@ impl PlexClient {
             }
         }
         Ok(results)
+    }
+
+    pub(crate) async fn resolve_direct_play_route(
+        &self,
+        server: &ServerConnection,
+        mut session: PlaybackSessionInfo,
+    ) -> PlaybackSessionInfo {
+        use futures_util::{StreamExt, stream};
+
+        if !session.is_direct_play {
+            return session;
+        }
+        let base = server.base_url.trim_end_matches('/');
+        let Some(path) = session
+            .stream_url
+            .strip_prefix(base)
+            .filter(|path| path.starts_with('/'))
+        else {
+            return session;
+        };
+
+        let urls = std::iter::once(base).chain(server.alternate_urls.iter().map(String::as_str));
+        let routes = plex_routes(urls);
+        if routes.len() <= 1 {
+            return session;
+        }
+
+        // Plex can answer /identity and metadata requests on a route that fails
+        // to serve the actual file. Probe the selected version without downloading it.
+        let headers = self.base_headers(Some(&server.access_token));
+        let selected = {
+            let probes = stream::iter(routes)
+                .map(|(_, route, derived)| {
+                    let headers = headers.clone();
+                    async move {
+                        if derived && !self.probe_identity(&route, Some(&server.machine_id)).await
+                        {
+                            return None;
+                        }
+                        let response = self
+                            .http
+                            .get(format!("{route}{path}"))
+                            .headers(headers)
+                            .header(header::RANGE, "bytes=0-0")
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                        response
+                            .is_ok_and(|response| response.status().is_success())
+                            .then_some(route)
+                    }
+                })
+                .buffered(8)
+                .filter_map(std::future::ready);
+            futures_util::pin_mut!(probes);
+            probes.next().await
+        };
+        if let Some(route) = selected.filter(|route| route != base) {
+            session.stream_url = format!("{route}{path}");
+            for url in session
+                .hls_stream_url
+                .iter_mut()
+                .chain(session.scrub_bif_url.iter_mut())
+                .chain(
+                    session
+                        .subtitle_streams
+                        .iter_mut()
+                        .filter_map(|stream| stream.external_url.as_mut()),
+                )
+            {
+                if let Some(path) = url.strip_prefix(base).filter(|path| path.starts_with('/')) {
+                    *url = format!("{route}{path}");
+                }
+            }
+        }
+        // Leave the original session available when the probes are inconclusive.
+        session
     }
 
     pub fn build_playback_session(
@@ -2182,6 +2274,47 @@ pub(crate) fn parse_plex_item(server: &ServerConnection, v: &Value) -> MediaItem
     }
 }
 
+fn plex_routes<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<(u8, String, bool)> {
+    let mut routes = Vec::new();
+    let mut derived_routes = Vec::new();
+    for route in urls {
+        let route = route.trim_end_matches('/');
+        let Ok(url) = url::Url::parse(route) else {
+            continue;
+        };
+        let host = url.host_str().unwrap_or_default();
+        let embedded_ip = host
+            .strip_suffix(".plex.direct")
+            .and_then(|host| host.split_once('.'))
+            .filter(|(_, certificate)| !certificate.is_empty() && !certificate.contains('.'))
+            .and_then(|(ip, _)| ip.replace('-', ".").parse::<Ipv4Addr>().ok())
+            .filter(Ipv4Addr::is_private);
+        let local = embedded_ip.is_some()
+            || host
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_private() || ip.is_loopback());
+        let priority = match (local, url.scheme()) {
+            (true, "https") => 0,
+            (true, "http") => 1,
+            (false, "http" | "https") => 2,
+            _ => continue,
+        };
+        if !routes.iter().any(|(_, existing, _)| existing == route) {
+            routes.push((priority, route.to_string(), false));
+        }
+        if let (Some(ip), Some(port)) = (embedded_ip, url.port()) {
+            derived_routes.push(format!("http://{ip}:{port}"));
+        }
+    }
+    for route in derived_routes {
+        if !routes.iter().any(|(_, existing, _)| *existing == route) {
+            routes.push((1, route, true));
+        }
+    }
+    routes.sort_by_key(|(priority, _, _)| *priority);
+    routes
+}
+
 fn plex_flag(value: &Value) -> bool {
     value
         .as_bool()
@@ -2460,6 +2593,97 @@ mod detail_loading_tests {
         assert_eq!(credits.len(), 2);
         assert!(credits.iter().any(|i| i.media_type == MediaType::Movie));
         assert!(credits.iter().any(|i| i.media_type == MediaType::Show));
+    }
+
+    #[test]
+    fn lan_routes_precede_public_plex_routes() {
+        let public = "https://203-0-113-20.certificate.plex.direct:8443";
+        let local = "https://10-20-30-40.certificate.plex.direct:32400";
+        let routes = super::plex_routes([public, local]);
+        assert_eq!(
+            routes,
+            [
+                (0, local.into(), false),
+                (1, "http://10.20.30.40:32400".into(), true),
+                (2, public.into(), false),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_play_uses_working_plex_route() {
+        let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", remote.local_addr().unwrap());
+        let lan_url = format!("http://{}", lan.local_addr().unwrap());
+        let responses = tokio::spawn(async move {
+            for (listener, response) in [
+                (remote, "500 Internal Server Error"),
+                (lan, "206 Partial Content"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                let mut buffer = [0; 1024];
+                while !data.ends_with(b"\r\n\r\n") {
+                    let bytes = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(bytes, 0);
+                    data.extend_from_slice(&buffer[..bytes]);
+                }
+                let request = String::from_utf8(data).unwrap().to_ascii_lowercase();
+                assert!(request.starts_with("get /library/parts/4/file.mp4?"));
+                assert!(request.contains("\r\nrange: bytes=0-0\r\n"));
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let server = ServerConnection {
+            id: "s".into(),
+            name: "Test".into(),
+            server_type: ServerType::Plex,
+            base_url: base_url.clone(),
+            alternate_urls: vec![lan_url.clone()],
+            access_token: "test".into(),
+            user_id: None,
+            machine_id: "test".into(),
+            is_owned: true,
+            is_online: true,
+            profile_id: "default".into(),
+        };
+        let path = "/library/parts/4/file.mp4?download=0&X-Plex-Token=test";
+        let session = PlaybackSessionInfo {
+            stream_url: format!("{base_url}{path}"),
+            hls_stream_url: Some(format!("{base_url}/fallback.m3u8")),
+            container: Some("mp4".into()),
+            is_direct_play: true,
+            is_offline: false,
+            headers: vec![],
+            version_id: "4".into(),
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+            chapters: vec![],
+            markers: vec![],
+            resume_position_ms: 0,
+            next_item: None,
+            scrub_bif_url: Some(format!("{base_url}/library/parts/4/indexes/sd")),
+        };
+        let session = PlexClient::new("test".into())
+            .resolve_direct_play_route(&server, session)
+            .await;
+        assert_eq!(session.stream_url, format!("{lan_url}{path}"));
+        assert_eq!(
+            session.hls_stream_url,
+            Some(format!("{lan_url}/fallback.m3u8")),
+        );
+        assert_eq!(
+            session.scrub_bif_url,
+            Some(format!("{lan_url}/library/parts/4/indexes/sd")),
+        );
+        responses.await.unwrap();
     }
 
     #[tokio::test]

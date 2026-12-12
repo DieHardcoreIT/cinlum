@@ -1700,12 +1700,15 @@ impl CinlumEngine {
             crate::services::versions::preferred_version(&detail.versions).map(|v| v.id.clone())
         });
         let mut session = match server.server_type {
-            ServerType::Plex => self.plex.build_playback_session(
-                &server,
-                &detail,
-                version_id.as_deref(),
-                quality,
-            )?,
+            ServerType::Plex => {
+                let session = self.plex.build_playback_session(
+                    &server,
+                    &detail,
+                    version_id.as_deref(),
+                    quality,
+                )?;
+                self.plex.resolve_direct_play_route(&server, session).await
+            }
             ServerType::Jellyfin | ServerType::Emby => self.jellyfin.build_playback_session(
                 &server,
                 &detail,
