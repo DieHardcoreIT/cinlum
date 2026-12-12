@@ -1,0 +1,127 @@
+# Building Cinlum
+
+## Repository
+
+| Path | Purpose |
+| --- | --- |
+| crates/cinlum-core | Server clients, profiles, persistence, library logic, playback coordination |
+| crates/cinlum-desktop | Native Rust/GPUI desktop application |
+| crates/uniffi-bindgen | Swift and Kotlin binding generator |
+| apps/apple | SwiftUI iOS/iPadOS/tvOS applications and XCTest targets |
+| apps/android | Kotlin/Compose application, JVM and emulator tests |
+| assets | Cinlum artwork, fonts, and playback shaders |
+| scripts | Builds, CI checks, versioning, credits, and release packaging |
+| licenses | Preserved dependency notices and locked inventories |
+
+Clone the repository and use the exact Rust toolchain from rust-toolchain.toml. Cargo.lock is committed and every build should use locked dependencies. Python 3.11+ is required for repository tooling. Version changes go through scripts/version.py; do not edit individual platform version numbers.
+
+~~~bash
+git clone https://github.com/Dwayne1337/cinlum.git
+cd cinlum
+rustup show
+python3 scripts/version.py check
+cargo test --workspace --locked
+~~~
+
+## Desktop
+
+On Linux, install the build dependencies in scripts/ci/github-linux-deps.sh (review the package list before running a script that invokes sudo). On macOS, install the Xcode command line tools. Windows requires the Visual Studio C++ build tools and Windows SDK.
+
+~~~bash
+# macOS or Linux
+bash scripts/build-desktop.sh
+
+# Windows PowerShell
+./scripts/build-desktop.ps1
+
+# Static analysis and tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --profile ci -- -D warnings
+cargo test --workspace --locked
+python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+~~~
+
+The desktop executable is target/release/cinlum (cinlum.exe on Windows). macOS additionally produces target/release/Cinlum.app. Include the packaged notices when distributing any binary. Native playback uses a separately installed libmpv; [installation instructions](INSTALLING.md) cover each platform.
+
+The debug bridge is opt-in:
+
+~~~bash
+cargo build --workspace --bin cinlum --features cinlum-desktop/debug-bridge --locked
+~~~
+
+Production packaging rejects debug-bridge markers. Velorra's VELORRA_DEBUG_DIR, VELORRA_BACKGROUND, and VELORRA_WINDOW_SIZE are developer controls, not user-facing settings. Use a disposable profile for UI automation.
+
+## Apple apps
+
+Use a current Xcode release with iOS/tvOS 17+ SDKs and the ARM Rust targets. XcodeGen creates the project from apps/apple/project.yml. The pinned MPVKit package is resolved by Xcode.
+
+~~~bash
+brew install xcodegen
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+rustup target add aarch64-apple-tvos aarch64-apple-tvos-sim
+
+bash scripts/build-ios.sh simulator
+bash scripts/build-ios.sh device
+bash scripts/build-tvos.sh simulator
+bash scripts/build-tvos.sh device
+
+# Real XCTest execution, with an isolated simulator
+bash scripts/ci/github-apple.sh iOS simulator iPhone
+bash scripts/ci/github-apple.sh iOS simulator iPad
+bash scripts/ci/github-apple.sh tvOS simulator AppleTV
+~~~
+
+The CI scripts create and remove their own simulator. They reject a successful test command that reports zero executed tests. Unsigned device compilation proves the source builds for the device architecture; it does not install an application on a physical iPhone.
+
+For a signed local build, open the generated Cinlum.xcodeproj and choose your development team. Keep signing certificates, provisioning profiles, credentials, and server data out of Git.
+
+iPhone/iPad playback uses the pinned LGPL MPVKit build. scripts/apple-codecs.py builds the additional FFmpeg codec objects in DerivedData from a pinned source revision. Apple source/relink information is recorded in the third-party notices. To change the linked media build, edit the package pin, regenerate the project, and rebuild.
+
+Opt-in real-server playback diagnostics require CINLUM_PLAYBACK_CHECK and the --cinlum-format-check launch argument. They sample media on an explicitly configured server, can cause transcoding/network traffic, and are not part of public CI. The normal build excludes that diagnostic entry point.
+
+## Android
+
+Use JDK 17, the checked-in Gradle 9.3.1 wrapper, Android SDK 36, build-tools 36.0.0, and NDK 28.2.13676358.
+
+~~~bash
+sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+rustup target add aarch64-linux-android x86_64-linux-android
+bash scripts/build-android.sh :app:testDebugUnitTest :app:lintDebug
+~~~
+
+Set ANDROID_HOME for a nonstandard SDK path, or configure an ignored local.properties in Android Studio. Gradle builds the Rust library and generated Kotlin bindings before compiling the application. For an ARM-only development build, add -PcinlumAbis=arm64-v8a.
+
+The JVM tests exercise generated bindings against the native host library, temporary SQLite data, and local HTTP fixtures. Installed-app tests require a booted emulator:
+
+~~~bash
+cd apps/android
+./gradlew -PcinlumAbis=x86_64 :app:connectedDebugAndroidTest
+~~~
+
+## Assets and dependency changes
+
+The logo's source geometry is in assets/cinlum.svg. Regenerate Apple and desktop raster icons on macOS with:
+
+~~~bash
+swift scripts/generate-icons.swift
+~~~
+
+The Android vector and adaptive foreground use the same geometry. Inter fonts keep their SIL Open Font License. Retain the notices embedded in shader sources.
+
+When dependencies change, update the appropriate lockfiles and regenerate credits:
+
+~~~bash
+python3 scripts/credits.py --write
+python3 scripts/credits.py --check
+~~~
+
+Review new licenses and source pins along with the dependency change. [CREDITS.md](../CREDITS.md) explains the inventories.
+
+## Version changes
+
+~~~bash
+python3 scripts/version.py set 3.1.0
+python3 scripts/version.py check
+~~~
+
+This updates VERSION, Cargo workspace/lockfile entries, Android versions, Apple target versions, and desktop bundle metadata together. A release-only stamp adds the channel and unique build number without making a commit back to main.

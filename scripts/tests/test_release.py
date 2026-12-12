@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def module(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+version = module("version")
+release = module("release")
+
+
+class VersionGateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        for relative in (
+            "VERSION", "Cargo.toml", "Cargo.lock", "apps/apple/project.yml",
+            "apps/android/app/build.gradle.kts", "scripts/build-desktop.sh",
+        ):
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, target)
+        (self.root / "VERSION").write_text("3.0.0\n")
+        version.sync("3.0.0", root=self.root)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def check(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            version.check(self.root)
+
+    def test_all_platform_versions_are_synced_and_drift_fails(self):
+        self.check()
+        gradle = self.root / "apps/android/app/build.gradle.kts"
+        gradle.write_text(gradle.read_text().replace('versionName = "3.0.0"', 'versionName = "99.0.0"'))
+        with self.assertRaisesRegex(ValueError, "Android version"):
+            self.check()
+
+    def test_nightly_stamp_keeps_apple_numeric_and_updates_every_mirror(self):
+        data = version.describe("nightly", 12301, "a" * 40, "20261212", self.root)
+        version.sync(data["version"], data["build"], data["base_version"], self.root)
+        (self.root / "release-version.json").write_text(json.dumps(data))
+        self.check()
+        self.assertEqual(data["tag"], "v3.0.0-nightly.20261212.12301")
+        self.assertIn('MARKETING_VERSION: "3.0.0"', (self.root / "apps/apple/project.yml").read_text())
+        self.assertIn('CURRENT_PROJECT_VERSION: "12301"', (self.root / "apps/apple/project.yml").read_text())
+        self.assertEqual(version.base_version(self.root), "3.0.0")
+
+    def test_stable_tag_has_no_prerelease_suffix(self):
+        data = version.describe("stable", 100, "b" * 40, "20261212", self.root)
+        self.assertEqual(data["version"], "3.0.0")
+        self.assertEqual(data["tag"], "v3.0.0")
+
+    def test_invalid_stamp_inputs_fail_before_writing(self):
+        for kwargs in (
+            {"build": 0}, {"build": 2_100_000_001}, {"sha": "main"},
+            {"date": "20260231"}, {"date": "2026-12-12"}, {"channel": "preview"},
+        ):
+            data = dict(channel="stable", build=101, sha="c" * 40, date="20261212", root=self.root)
+            data.update(kwargs)
+            with self.assertRaises(ValueError):
+                version.describe(**data)
+        self.check()
+
+    def test_numeric_version_constraints(self):
+        for invalid in ("03.0.0", "3.0", "3.0.0-nightly", "3.0.70000", "../main", "3.0.0\ninjected"):
+            (self.root / "VERSION").write_text(invalid)
+            with self.assertRaises(ValueError):
+                version.base_version(self.root)
+
+
+class ReleaseCompletenessTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.data = {"name": "Cinlum", "version": "3.0.0", "commit": "d" * 40, "channel": "stable"}
+        for platform in release.REQUIRED_KINDS:
+            suffix = ".apk" if platform == "android" else ".tar.gz" if platform in {"source", "linux-x64", "linux-arm64"} else ".zip"
+            (self.root / f"Cinlum-3.0.0-{platform}{suffix}").write_bytes(b"fixture-artifact-" + platform.encode())
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_complete_set_is_hashed_with_manifest(self):
+        manifest = release.finalize(self.root, self.data)
+        self.assertEqual(len(manifest["artifacts"]), 7)
+        checksums = (self.root / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(checksums), 8)
+        for line in checksums:
+            checksum, filename = line.split("  ", 1)
+            self.assertEqual(checksum, release.digest(self.root / filename))
+
+    def test_missing_platform_prevents_manifest(self):
+        (self.root / "Cinlum-3.0.0-android.apk").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing.*android"):
+            release.finalize(self.root, self.data)
+        self.assertFalse((self.root / "release-manifest.json").exists())
+
+    def test_unexpected_or_wrong_version_asset_is_rejected(self):
+        (self.root / "Cinlum-2.0.0-windows-x64.zip").write_bytes(b"wrong-version")
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            release.finalize(self.root, self.data)
+
+    def test_empty_binary_is_rejected(self):
+        (self.root / "Cinlum-3.0.0-android.apk").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            release.finalize(self.root, self.data)
+
+    def test_unsigned_android_name_cannot_be_a_release_asset(self):
+        self.assertIsNone(release.classify("Cinlum-3.0.0-android-unsigned.apk", "3.0.0"))
+
+
+class BuiltIdentityTests(unittest.TestCase):
+    def test_correct_compiled_identity_is_accepted(self):
+        expected = dict(name="Cinlum", version="3.0.0", commit="a" * 40, build=101, channel="stable")
+        actual = dict(expected, os="macos", arch="aarch64")
+        release.validate_identity(actual, expected, "macos-arm64")
+
+    def test_stale_or_wrong_platform_binary_is_rejected(self):
+        expected = dict(name="Cinlum", version="3.0.0", commit="a" * 40, build=101, channel="stable")
+        actual = dict(expected, os="linux", arch="x86_64")
+        for field, value in (("commit", "b" * 40), ("build", 1), ("version", "2.0.0"), ("arch", "aarch64"), ("os", "windows"), ("channel", "nightly")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                release.validate_identity(dict(actual, **{field: value}), expected, "linux-x64")
+
+
+if __name__ == "__main__":
+    unittest.main()

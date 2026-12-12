@@ -1,0 +1,240 @@
+//! Complete library cache identities and bounded persistence, separate from server paging.
+use crate::{LibraryPage, LibraryQuery, ServerConnection};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const FRESH_SECONDS: i64 = 5 * 60;
+pub const MAX_DISK_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryCacheScope {
+    pub profile_id: String,
+    pub server_id: String,
+    pub key: String,
+}
+
+impl LibraryCacheScope {
+    pub fn new(server: &ServerConnection, query: &LibraryQuery, collections: bool) -> Self {
+        let mut query = query.clone();
+        query.offset = 0;
+        query.limit = 0;
+        // Never put credentials into cache identifiers or diagnostic output.
+        let identity = serde_json::to_vec(&(
+            1,
+            &server.profile_id,
+            &server.id,
+            &server.server_type,
+            &server.access_token,
+            &server.user_id,
+            &server.machine_id,
+            query,
+            collections,
+        ))
+        .expect("library query serializes");
+        Self {
+            profile_id: server.profile_id.clone(),
+            server_id: server.id.clone(),
+            key: crate::encoding::hex_lower(&Sha256::digest(identity)),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CachedLibraryPage {
+    pub page: LibraryPage,
+    pub saved_at: i64,
+    pub bytes: usize,
+}
+
+pub fn now_seconds() -> i64 {
+    unix_seconds(std::time::SystemTime::now())
+}
+
+fn unix_seconds(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before_epoch) => {
+            let elapsed = before_epoch.duration();
+            let seconds = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
+            (-seconds).saturating_sub(i64::from(elapsed.subsec_nanos() != 0))
+        }
+    }
+}
+pub fn is_fresh(saved_at: i64, now: i64) -> bool {
+    saved_at <= now && now.saturating_sub(saved_at) < FRESH_SECONDS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ServerType, storage::Storage};
+
+    #[test]
+    fn unix_seconds_preserves_signed_timestamp_rounding() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(unix_seconds(UNIX_EPOCH), 0);
+        assert_eq!(unix_seconds(UNIX_EPOCH + Duration::from_millis(1500)), 1);
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_millis(1)), -1);
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_millis(1500)), -2);
+    }
+    fn server() -> ServerConnection {
+        ServerConnection {
+            id: "server".into(),
+            name: "Server".into(),
+            server_type: ServerType::Plex,
+            base_url: "http://localhost".into(),
+            alternate_urls: vec![],
+            access_token: "secret-token".into(),
+            user_id: None,
+            machine_id: "machine".into(),
+            is_owned: true,
+            is_online: true,
+            profile_id: "default".into(),
+        }
+    }
+    fn query() -> LibraryQuery {
+        LibraryQuery {
+            server_id: "server".into(),
+            library_id: "movies".into(),
+            sort_by: "title".into(),
+            sort_descending: false,
+            unwatched_only: false,
+            favorites_only: false,
+            genre: None,
+            year: None,
+            letter: None,
+            folder_mode: false,
+            folder_id: None,
+            offset: 0,
+            limit: 2000,
+        }
+    }
+    fn empty() -> LibraryPage {
+        LibraryPage {
+            items: vec![],
+            total_count: Some(0),
+        }
+    }
+    #[test]
+    fn cache_identity_covers_authentication_profile_and_every_view_option() {
+        let server = server();
+        let query = query();
+        let base = LibraryCacheScope::new(&server, &query, false);
+        assert_eq!(
+            base.key, "a8fe2be819c05533c9a8b3b03bb02074f3a357cfe75c8bfe5406a82d42f86d53",
+            "existing disk cache identities must survive the sha2 upgrade"
+        );
+        assert!(!base.key.contains("secret"));
+        let mut paging = query.clone();
+        paging.offset = 500;
+        paging.limit = 100;
+        assert_eq!(base, LibraryCacheScope::new(&server, &paging, false));
+        let mut other = server.clone();
+        other.access_token = "other-token".into();
+        assert_ne!(base.key, LibraryCacheScope::new(&other, &query, false).key);
+        other = server.clone();
+        other.profile_id = "other-profile".into();
+        assert_ne!(base.key, LibraryCacheScope::new(&other, &query, false).key);
+        assert_ne!(base.key, LibraryCacheScope::new(&server, &query, true).key);
+        for mutate in [
+            |q: &mut LibraryQuery| q.sort_descending = true,
+            |q: &mut LibraryQuery| q.unwatched_only = true,
+            |q: &mut LibraryQuery| q.sort_by = "year".into(),
+            |q: &mut LibraryQuery| q.library_id = "shows".into(),
+            |q: &mut LibraryQuery| q.folder_mode = true,
+            |q: &mut LibraryQuery| q.letter = Some("D".into()),
+        ] {
+            let mut changed = query.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                base.key,
+                LibraryCacheScope::new(&server, &changed, false).key
+            );
+        }
+    }
+    #[test]
+    fn cache_survives_restart_accepts_empty_libraries_and_rejects_partial_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let scope = LibraryCacheScope::new(&server(), &query(), false);
+        let storage = Storage::open(&path).unwrap();
+        storage.save_library(&scope, &empty(), 100).unwrap();
+        assert!(
+            storage
+                .save_library(
+                    &scope,
+                    &LibraryPage {
+                        items: vec![],
+                        total_count: Some(10)
+                    },
+                    200
+                )
+                .is_err()
+        );
+        drop(storage);
+        let storage = Storage::open(&path).unwrap();
+        let saved = storage.cached_library(&scope).unwrap().unwrap();
+        assert_eq!(saved.saved_at, 100);
+        assert_eq!(saved.page.total_count, Some(0));
+        assert!(saved.bytes > 0);
+        let mut wrong_profile = scope.clone();
+        wrong_profile.profile_id = "another".into();
+        assert!(storage.cached_library(&wrong_profile).unwrap().is_none());
+        assert!(is_fresh(100, 399));
+        assert!(!is_fresh(100, 400));
+        assert!(!is_fresh(500, 400));
+        storage.expire_library_cache("server", "another").unwrap();
+        assert_eq!(
+            storage.cached_library(&scope).unwrap().unwrap().saved_at,
+            100
+        );
+        storage.expire_library_cache("server", "default").unwrap();
+        assert_eq!(storage.cached_library(&scope).unwrap().unwrap().saved_at, 0);
+    }
+    #[test]
+    fn corrupt_cache_falls_back_to_network_and_disk_entry_count_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        let storage = Storage::open(&path).unwrap();
+        let mut scope = LibraryCacheScope::new(&server(), &query(), false);
+        for i in 0..13 {
+            scope.key = i.to_string();
+            storage.save_library(&scope, &empty(), i).unwrap();
+        }
+        scope.key = "0".into();
+        assert!(storage.cached_library(&scope).unwrap().is_none());
+        scope.key = "12".into();
+        assert!(storage.cached_library(&scope).unwrap().is_some());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE library_cache SET json='broken' WHERE cache_key='12'",
+            [],
+        )
+        .unwrap();
+        assert!(storage.cached_library(&scope).unwrap().is_none());
+        db.execute(
+            "UPDATE library_cache SET json='{\"items\":[],\"total_count\":5}' WHERE cache_key='12'",
+            [],
+        )
+        .unwrap();
+        assert!(storage.cached_library(&scope).unwrap().is_none());
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM library_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 12);
+        db.execute(
+            "UPDATE library_cache SET bytes=?1 WHERE cache_key='11'",
+            [MAX_DISK_BYTES as i64 + 1],
+        )
+        .unwrap();
+        scope.key = "new".into();
+        storage.save_library(&scope, &empty(), 100).unwrap();
+        let weight: i64 = db
+            .query_row("SELECT sum(bytes) FROM library_cache", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            weight <= MAX_DISK_BYTES as i64,
+            "disk budget is enforced independently of the entry count"
+        );
+    }
+}

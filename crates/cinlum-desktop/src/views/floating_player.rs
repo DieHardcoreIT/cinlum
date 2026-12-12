@@ -1,0 +1,233 @@
+use crate::{app::CinlumApp, state::VideoFit};
+use gpui::{
+    Context, Entity, FocusHandle, Focusable, ImageSource, MouseButton, ObjectFit, Render,
+    RenderImage, Window, div, img, prelude::*, px, rgb,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use velorra::PressIconButton;
+
+pub struct FloatingPlayer {
+    app: Entity<CinlumApp>,
+    frame: Option<Arc<RenderImage>>,
+    playing: bool,
+    zoom: f64,
+    fit: VideoFit,
+    show_controls: bool,
+    last_interaction: Instant,
+    focus_handle: FocusHandle,
+}
+
+impl FloatingPlayer {
+    pub fn new(
+        app: Entity<CinlumApp>,
+        frame: Option<Arc<RenderImage>>,
+        playing: bool,
+        zoom: f64,
+        fit: VideoFit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        velorra::configure_floating_window(window);
+        // The small window owns the frame pump. The hidden main window still polls
+        // playback status, but never renders or uploads a second copy of the video.
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                if weak
+                    .update_in(cx, |this, window, cx| {
+                        let snapshot = this.app.update(cx, |app, _| {
+                            if !app.pip_window.is_some_and(|pip| {
+                                pip.window_id() == window.window_handle().window_id()
+                            }) {
+                                return None;
+                            }
+                            let changed = app.pump_video_frame(window);
+                            app.active_video.as_ref().map(|v| {
+                                (
+                                    changed,
+                                    v.current_frame.clone(),
+                                    v.is_playing,
+                                    v.zoom,
+                                    v.fit_mode,
+                                )
+                            })
+                        });
+                        if let Some((changed, frame, playing, zoom, fit)) = snapshot {
+                            let controls = this.last_interaction.elapsed() < Duration::from_secs(2);
+                            if changed
+                                || this.playing != playing
+                                || this.zoom != zoom
+                                || this.fit != fit
+                                || this.show_controls != controls
+                            {
+                                this.frame = frame;
+                                this.playing = playing;
+                                this.zoom = zoom;
+                                this.fit = fit;
+                                this.show_controls = controls;
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            app,
+            frame,
+            playing,
+            zoom,
+            fit,
+            show_controls: true,
+            last_interaction: Instant::now(),
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn release_frame(&mut self, window: &mut Window) {
+        if let Some(frame) = self.frame.take() {
+            let _ = window.drop_image(frame);
+        }
+    }
+
+    pub fn return_to_main(&self, cx: &mut Context<Self>) {
+        // Finish the input callback before closing this window or updating the main one.
+        let app = self.app.clone();
+        cx.defer(move |cx| app.update(cx, |app, cx| app.video_return_from_pip(cx)));
+    }
+}
+
+impl Focusable for FloatingPlayer {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for FloatingPlayer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        velorra::window_drag_region_with_double_click(
+            "pip-player",
+            cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.app
+                    .update(cx, |app, cx| app.video_toggle_play_pause(cx));
+            }),
+        )
+        .track_focus(&self.focus_handle)
+        .size_full()
+        .relative()
+        .bg(rgb(0))
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            this.last_interaction = Instant::now();
+            if !this.show_controls {
+                this.show_controls = true;
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            }),
+        )
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            match event.keystroke.key.as_str() {
+                "space" => this
+                    .app
+                    .update(cx, |app, cx| app.video_toggle_play_pause(cx)),
+                "left" => this
+                    .app
+                    .update(cx, |app, cx| app.video_seek_relative(-10.0, cx)),
+                "right" => this
+                    .app
+                    .update(cx, |app, cx| app.video_seek_relative(10.0, cx)),
+                "m" => this.app.update(cx, |app, cx| app.video_toggle_mute(cx)),
+                "escape" | "p" => this.return_to_main(cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            this.last_interaction = Instant::now();
+        }))
+        .when_some(self.frame.clone(), |el, frame| {
+            el.child(
+                img(ImageSource::Render(frame))
+                    .w(gpui::relative(self.zoom as f32))
+                    .h(gpui::relative(self.zoom as f32))
+                    .flex_none()
+                    .object_fit(if self.fit == VideoFit::Stretch {
+                        ObjectFit::Fill
+                    } else {
+                        ObjectFit::Contain
+                    }),
+            )
+        })
+        // X11 drag uses bubbling; keep the parent hover live over controls.
+        .when(self.show_controls || !self.playing, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        PressIconButton::new(
+                            "pip-play-pause",
+                            if self.playing {
+                                "icons/pause.svg"
+                            } else {
+                                "icons/play.svg"
+                            },
+                        )
+                        .when(!cfg!(target_os = "linux"), |button| button.occlude())
+                        .size(56.0)
+                        .icon_size(30.0)
+                        .on_press(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.last_interaction = Instant::now();
+                            this.app
+                                .update(cx, |app, cx| app.video_toggle_play_pause(cx));
+                        })),
+                    ),
+            )
+            .child(
+                div().absolute().top(px(6.0)).right(px(6.0)).child(
+                    PressIconButton::new("pip-return", "icons/picture-in-picture.svg")
+                        .when(!cfg!(target_os = "linux"), |button| button.occlude())
+                        .size(40.0)
+                        .icon_size(20.0)
+                        .on_press(cx.listener(|this, _, _, cx| this.return_to_main(cx))),
+                ),
+            )
+        })
+        .child(velorra::window_resize_handles(window))
+    }
+}
+
+/// Keep only PiP on screen without destroying the main window or its playback state.
+pub fn hide_main_window(window: &Window) {
+    velorra::hide_window(window);
+}
+
+pub fn show_main_window(window: &mut Window) {
+    // Background launches are used for visual verification and must not steal focus.
+    #[cfg(feature = "debug-bridge")]
+    let activate = !velorra::is_background_launch();
+    #[cfg(not(feature = "debug-bridge"))]
+    let activate = true;
+    velorra::show_window(window, activate);
+}

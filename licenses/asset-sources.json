@@ -1,0 +1,133 @@
+{
+  "format_version": 1,
+  "files": [
+    {
+      "path": "assets/shaders/anime4k/Anime4K_AutoDownscalePre_x2.glsl",
+      "sha256": "8c58291740146bd766a4d73f132775a797fe80f7d07919b5d767e27a5dc85656"
+    },
+    {
+      "path": "licenses/assets/Anime4K_AutoDownscalePre_x2-NOTICE.txt",
+      "sha256": "74853ce8f06d0d788f518aeee13c5a789f6cf9be10e417d1bb57454a2ac03472"
+    },
+    {
+      "path": "assets/shaders/anime4k/Anime4K_Clamp_Highlights.glsl",
+      "sha256": "a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a"
+    },
+    {
+      "path": "licenses/assets/Anime4K_Clamp_Highlights-NOTICE.txt",
+      "sha256": "96db1b4a359df16db0d8c4542ebea489dbf6cbc02aa04eda10d3409de44cb88a"
+    },
+    {
+      "path": "assets/shaders/anime4k/Anime4K_Restore_CNN_M.glsl",
+      "sha256": "67ea3ed26539e8de3b7d307688535d2ff17e8d147e11dda0247da7770dbecf41"
+    },
+    {
+      "path": "licenses/assets/Anime4K_Restore_CNN_M-NOTICE.txt",
+      "sha256": "96db1b4a359df16db0d8c4542ebea489dbf6cbc02aa04eda10d3409de44cb88a"
+    },
+    {
+      "path": "assets/shaders/anime4k/Anime4K_Restore_CNN_VL.glsl",
+      "sha256": "35036722733305cd4d4e57660b883bbe2569ba2914033c254327107d7b77e35e"
+    },
+    {
+      "path": "licenses/assets/Anime4K_Restore_CNN_VL-NOTICE.txt",
+      "sha256": "96db1b4a359df16db0d8c4542ebea489dbf6cbc02aa04eda10d3409de44cb88a"
+    },
+    {
+      "path": "assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_M.glsl",
+      "sha256": "716e02098a68f0d648761f2b96b4dd139e1cb09b174bb369fca3aa34328fff7e"
+    },
+    {
+      "path": "licenses/assets/Anime4K_Upscale_CNN_x2_M-NOTICE.txt",
+      "sha256": "96db1b4a359df16db0d8c4542ebea489dbf6cbc02aa04eda10d3409de44cb88a"
+    },
+    {
+      "path": "assets/shaders/anime4k/Anime4K_Upscale_CNN_x2_VL.glsl",
+      "sha256": "5638fe31c37c151a3443fea3451a3ef91af073f4dbb9615f6c0d1e29db11493d"
+    },
+    {
+      "path": "licenses/assets/Anime4K_Upscale_CNN_x2_VL-NOTICE.txt",
+      "sha256": "96db1b4a359df16db0d8c4542ebea489dbf6cbc02aa04eda10d3409de44cb88a"
+    },
+    {
+      "path": "assets/shaders/artcnn/ArtCNN_C4F16.glsl",
+      "sha256": "03d0b3d31cb82c898a94a46663021a3e8f02c5a21d69c5cfdf0208de4bfd453e"
+    },
+    {
+      "path": "licenses/assets/ArtCNN_C4F16-NOTICE.txt",
+      "sha256": "13a6869be9d6a9ad5f271293d74fc29048623f2f3140ca4f563c3f0d01607727"
+    },
+    {
+      "path": "assets/shaders/artcnn/ArtCNN_C4F16_DN.glsl",
+      "sha256": "047f33cd43ca3751b00c7c81206e076ac921c1fbc06d49f23010a0b428271acf"
+    },
+    {
+      "path": "licenses/assets/ArtCNN_C4F16_DN-NOTICE.txt",
+      "sha256": "13a6869be9d6a9ad5f271293d74fc29048623f2f3140ca4f563c3f0d01607727"
+    },
+    {
+      "path": "assets/shaders/artcnn/ArtCNN_C4F16_DS.glsl",
+      "sha256": "57df650fddec3969e17799f5522c9b03dd2d33b1aeace237fef216bf3858125a"
+    },
+    {
+      "path": "licenses/assets/ArtCNN_C4F16_DS-NOTICE.txt",
+      "sha256": "13a6869be9d6a9ad5f271293d74fc29048623f2f3140ca4f563c3f0d01607727"
+    },
+    {
+      "path": "assets/shaders/artcnn/ArtCNN_C4F32.glsl",
+      "sha256": "f773bce6cf5fe7e5e5d599a695edd40df5cd7a20c3d08c4d164d07591d5bead3"
+    },
+    {
+      "path": "licenses/assets/ArtCNN_C4F32-NOTICE.txt",
+      "sha256": "13a6869be9d6a9ad5f271293d74fc29048623f2f3140ca4f563c3f0d01607727"
+    },
+    {
+      "path": "assets/shaders/artcnn/ArtCNN_C4F32_DN.glsl",
+      "sha256": "6b51a6f7d75826c9492c3f78b5e60acffa24a71928e2d47c4a329423922a143c"
+    },
+    {
+      "path": "licenses/assets/ArtCNN_C4F32_DN-NOTICE.txt",
+      "sha256": "13a6869be9d6a9ad5f271293d74fc29048623f2f3140ca4f563c3f0d01607727"
+    },
+    {
+      "path": "assets/shaders/artcnn/ArtCNN_C4F32_DS.glsl",
+      "sha256": "a04c9cba6fbb8e6db9239d61848390208aedf8e348ef116e12174c803d22077e"
+    },
+    {
+      "path": "licenses/assets/ArtCNN_C4F32_DS-NOTICE.txt",
+      "sha256": "13a6869be9d6a9ad5f271293d74fc29048623f2f3140ca4f563c3f0d01607727"
+    },
+    {
+      "path": "assets/shaders/nvscaler/NVScaler.glsl",
+      "sha256": "bac778ec0108d272e4dad97794a3c257e65bbebd52aa762f95bce930cbd6b73c"
+    },
+    {
+      "path": "licenses/assets/NVScaler-NOTICE.txt",
+      "sha256": "c978863db35fce7ab9e44fd0fd77972d985edd679130fd2abff66b3a1cbb9a00"
+    },
+    {
+      "path": "assets/typography/licenses/Inter-OFL.txt",
+      "sha256": "5dd548d31a85f756e01d63e00d7faf1e324103ed3e9102fcbbabf2cc2db6dd39"
+    },
+    {
+      "path": "licenses/assets/Inter-OFL.txt",
+      "sha256": "5dd548d31a85f756e01d63e00d7faf1e324103ed3e9102fcbbabf2cc2db6dd39"
+    },
+    {
+      "path": "assets/typography/res/font/inter_bold.ttf",
+      "sha256": "690ea9fe90414fe7c4e7f4a5ad9999ddb430efffc909e033efef34ab238fb7d9"
+    },
+    {
+      "path": "assets/typography/res/font/inter_medium.ttf",
+      "sha256": "adb3ba3c288389d69f0795761042009c2753e26f47a4bccbbaff6c1ef3cf4f71"
+    },
+    {
+      "path": "assets/typography/res/font/inter_regular.ttf",
+      "sha256": "1187aa94c49b9fd1c2f921c75e54437f4fd525f57b0643a97414611f41f7bd45"
+    },
+    {
+      "path": "assets/typography/res/font/inter_semibold.ttf",
+      "sha256": "1d1b718b45253132939670e8880b4065028895006301093ca160eebc42f38806"
+    }
+  ]
+}

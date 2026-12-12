@@ -1,0 +1,201 @@
+use cinlum_core::{
+    LibraryQuery, ServerConnection, ServerType,
+    clients::{jellyfin::JellyfinClient, plex::PlexClient},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+fn query() -> LibraryQuery {
+    LibraryQuery {
+        server_id: "test".into(),
+        library_id: "1".into(),
+        sort_by: "addedAt".into(),
+        sort_descending: true,
+        unwatched_only: true,
+        favorites_only: false,
+        genre: None,
+        year: None,
+        letter: None,
+        folder_mode: false,
+        folder_id: None,
+        offset: 0,
+        limit: 120,
+    }
+}
+
+fn server(base_url: String, server_type: ServerType) -> ServerConnection {
+    ServerConnection {
+        id: "test".into(),
+        name: "Test".into(),
+        server_type,
+        base_url,
+        alternate_urls: vec![],
+        access_token: "test".into(),
+        user_id: Some("user".into()),
+        machine_id: "test".into(),
+        is_owned: true,
+        is_online: true,
+        profile_id: "test".into(),
+    }
+}
+
+async fn fixture(plex: bool) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut paths = Vec::new();
+        for offset in [0, 120] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            paths.push(
+                String::from_utf8_lossy(&request[..n])
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_string(),
+            );
+            let items: Vec<_> = (offset..offset + 120).map(|id| if plex {
+                serde_json::json!({"ratingKey":id.to_string(),"title":format!("The Movie {id}"),"titleSort":format!("Movie {id}"),"type":"movie"})
+            } else {
+                serde_json::json!({"Id":id.to_string(),"Name":format!("The Movie {id}"),"SortName":format!("Movie {id}"),"Type":"Movie"})
+            }).collect();
+            let body = if plex {
+                serde_json::json!({"MediaContainer":{"size":120,"totalSize":345,"Metadata":items}})
+            } else {
+                serde_json::json!({"TotalRecordCount":345,"Items":items})
+            }
+            .to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+        }
+        paths
+    });
+    (base, task)
+}
+
+#[tokio::test]
+async fn plex_preserves_filtered_total_and_pages_without_repeating_items() {
+    let (base, task) = fixture(true).await;
+    let server = server(base, ServerType::Plex);
+    let client = PlexClient::new("test".into());
+    let mut query = query();
+    let first = client.get_library_page(&server, &query).await.unwrap();
+    query.offset = 120;
+    let second = client.get_library_page(&server, &query).await.unwrap();
+    assert_eq!(first.total_count, Some(345));
+    assert_eq!(second.total_count, Some(345));
+    assert_eq!(first.items.len(), 120);
+    assert_eq!(first.items[0].sort_title.as_deref(), Some("Movie 0"));
+    // Older disk snapshots without the new ordering key remain readable.
+    let mut legacy = serde_json::to_value(&first.items[0]).unwrap();
+    legacy.as_object_mut().unwrap().remove("sort_title");
+    assert!(
+        serde_json::from_value::<cinlum_core::MediaItem>(legacy)
+            .unwrap()
+            .sort_title
+            .is_none()
+    );
+    assert_eq!(second.items.first().unwrap().id, "120");
+    let paths = task.await.unwrap();
+    assert!(paths[1].contains("X-Plex-Container-Start=120"));
+    assert!(paths[0].contains("sort=addedAt:desc"));
+    assert!(paths[0].contains("unwatched=1"));
+}
+
+#[tokio::test]
+async fn jellyfin_preserves_filtered_total_and_pages_without_repeating_items() {
+    let (base, task) = fixture(false).await;
+    let server = server(base, ServerType::Jellyfin);
+    let client = JellyfinClient::new("test".into());
+    let mut query = query();
+    let first = client.get_library_page(&server, &query).await.unwrap();
+    query.offset = 120;
+    let second = client.get_library_page(&server, &query).await.unwrap();
+    assert_eq!(first.total_count, Some(345));
+    assert_eq!(second.total_count, Some(345));
+    assert_eq!(first.items.len(), 120);
+    assert_eq!(first.items[0].sort_title.as_deref(), Some("Movie 0"));
+    // Older disk snapshots without the new ordering key remain readable.
+    let mut legacy = serde_json::to_value(&first.items[0]).unwrap();
+    legacy.as_object_mut().unwrap().remove("sort_title");
+    assert!(
+        serde_json::from_value::<cinlum_core::MediaItem>(legacy)
+            .unwrap()
+            .sort_title
+            .is_none()
+    );
+    assert_eq!(second.items.first().unwrap().id, "120");
+    let paths = task.await.unwrap();
+    assert!(paths[1].contains("StartIndex=120"));
+    assert!(paths[0].contains("SortBy=DateCreated"));
+    assert!(paths[0].contains("IsPlayed=false"));
+}
+
+#[tokio::test]
+async fn complete_library_fetches_every_capped_page_and_preserves_filters() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let count = socket.read(&mut request).await.unwrap();
+            let path = String::from_utf8_lossy(&request[..count])
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .to_string();
+            let start: usize = url::Url::parse(&format!("http://localhost{path}"))
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == "StartIndex")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            paths.push(path);
+            let items: Vec<_> = (start..(start + 120).min(345))
+                .map(|id| {
+                    serde_json::json!({
+                        "Id": id.to_string(), "Name": format!("D title {id}"), "Type": "Movie",
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({"TotalRecordCount": 345, "Items": items}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+        }
+        paths
+    });
+    let directory =
+        std::env::temp_dir().join(format!("cinlum-complete-library-{}", uuid::Uuid::new_v4()));
+    let engine = cinlum_core::CinlumEngine::new(directory.to_string_lossy().into()).unwrap();
+    let mut connection = server(base, ServerType::Jellyfin);
+    connection.profile_id = engine.active_profile().unwrap().id;
+    engine.add_manual_server(connection).unwrap();
+    let mut query = query();
+    query.letter = Some("D".into());
+    let snapshot = engine.get_complete_library(query).await.unwrap();
+    assert_eq!(snapshot.items.len(), 345);
+    assert_eq!(snapshot.total_count, Some(345));
+    assert_eq!(snapshot.items.last().unwrap().id, "344");
+    let paths = task.await.unwrap();
+    for offset in [0, 120, 240] {
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains(&format!("StartIndex={offset}")))
+        );
+    }
+    for path in &paths {
+        assert!(path.contains("Limit=2000"), "{path}");
+        assert!(path.contains("NameStartsWith=D"), "{path}");
+        assert!(path.contains("IsPlayed=false"), "{path}");
+        assert!(path.contains("SortBy=DateCreated"), "{path}");
+        assert!(path.contains("SortOrder=Descending"), "{path}");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(directory).unwrap();
+}

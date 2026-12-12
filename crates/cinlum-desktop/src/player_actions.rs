@@ -1,0 +1,1054 @@
+use crate::{
+    app::CinlumApp,
+    state::{PlayerPanel, VideoFit},
+};
+use cinlum_core::{MediaType, ScopedTrackPref, SkipMode, SubtitleSearchResult, TranscodeQuality};
+use gpui::{Context, Window, prelude::*};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub struct PlaybackRestore {
+    pub server_id: String,
+    pub item_id: String,
+    pub position_ms: i64,
+    pub playing: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub zoom: f64,
+    pub fit: VideoFit,
+    pub audio_delay_ms: i32,
+    pub subtitle_delay_ms: i32,
+    pub subtitle_position: i32,
+    pub sleep_deadline: Option<Instant>,
+    pub sleep_at_end: bool,
+}
+
+impl CinlumApp {
+    pub fn close_player_menus(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.panel = None;
+            v.show_audio_menu = false;
+            v.show_sub_menu = false;
+            v.show_chapters_menu = false;
+            v.seek_preview_ms = None;
+        }
+        cx.notify();
+    }
+
+    pub fn open_player_panel(&mut self, panel: PlayerPanel, cx: &mut Context<Self>) {
+        let open = self
+            .active_video
+            .as_ref()
+            .is_some_and(|v| v.panel == Some(panel));
+        self.close_player_menus(cx);
+        if let Some(v) = &mut self.active_video {
+            v.panel = (!open).then_some(panel);
+        }
+        self.video_touch_hud(cx);
+    }
+
+    pub fn initialize_player_controls(
+        &mut self,
+        restore: Option<PlaybackRestore>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = &mut self.active_video else {
+            return;
+        };
+        let defaults = self.settings.playback_defaults.normalized();
+        v.zoom = defaults.zoom;
+        v.fit_mode = defaults.fit;
+        v.speed = defaults.speed;
+        v.volume = defaults.volume;
+        v.audio_delay_ms = defaults.audio_delay_ms;
+        v.subtitle_delay_ms = defaults.subtitle_delay_ms;
+        v.subtitle_position = defaults.subtitle_position;
+        if self.settings.remember_tracks_per_title {
+            let key = format!(
+                "{}::{}",
+                v.item.server_id,
+                v.item.grandparent_id.as_deref().unwrap_or(&v.item.id)
+            );
+            if let Ok(Some(pref)) = self.engine.get_scoped_track_pref(key) {
+                v.audio_delay_ms = pref.audio_delay_ms;
+                v.subtitle_delay_ms = pref.subtitle_delay_ms;
+                if let Some(id) = pref.audio_stream_id
+                    && let Some(idx) = v.session.audio_streams.iter().position(|s| s.id == id)
+                {
+                    if let Some(p) = &v.player {
+                        p.set_string("aid", &(idx + 1).to_string());
+                    }
+                    v.selected_audio_id = Some(id);
+                }
+                if let Some(id) = pref.subtitle_stream_id {
+                    if id == "off" {
+                        if let Some(p) = &v.player {
+                            p.select_subtitle_track(None, None);
+                        }
+                        v.selected_subtitle_id = None;
+                    } else if let Some(st) = v.session.subtitle_streams.iter().find(|s| s.id == id)
+                    {
+                        if let Some(p) = &v.player {
+                            if let Some(url) = st.external_url.as_deref().filter(|_| st.is_external)
+                            {
+                                p.select_subtitle_track(None, Some(url));
+                            } else if let Some(idx) = v
+                                .session
+                                .subtitle_streams
+                                .iter()
+                                .filter(|s| !s.is_external)
+                                .position(|s| s.id == id)
+                            {
+                                p.select_subtitle_track(Some(idx), None);
+                            }
+                        }
+                        v.selected_subtitle_id = Some(id);
+                    }
+                }
+            }
+        }
+        if let Some(r) = restore {
+            v.volume = r.volume;
+            v.is_muted = r.muted;
+            v.speed = r.speed;
+            v.zoom = r.zoom;
+            v.fit_mode = r.fit;
+            v.audio_delay_ms = r.audio_delay_ms;
+            v.subtitle_delay_ms = r.subtitle_delay_ms;
+            v.subtitle_position = r.subtitle_position;
+            v.sleep_deadline = r.sleep_deadline;
+            v.sleep_at_end = r.sleep_at_end;
+            if let Some(p) = &v.player {
+                p.set_flag("pause", !r.playing);
+                p.set_flag("mute", r.muted);
+            }
+        }
+        if let Some(p) = &v.player {
+            p.set_double("volume", v.volume * 100.0);
+            p.set_double("speed", v.speed);
+            p.set_double(
+                "panscan",
+                if v.fit_mode == VideoFit::Fill {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            p.set_stretch(v.fit_mode == VideoFit::Stretch);
+            for (property, value) in [
+                ("brightness", defaults.brightness),
+                ("contrast", defaults.contrast),
+                ("saturation", defaults.saturation),
+                ("gamma", defaults.gamma),
+            ] {
+                p.set_double(property, value);
+            }
+            p.set_double("audio-delay", v.audio_delay_ms as f64 / 1000.0);
+            p.set_double("sub-delay", v.subtitle_delay_ms as f64 / 1000.0);
+            p.set_double("sub-pos", v.subtitle_position as f64);
+            v.audio_device = p
+                .get_string("audio-device")
+                .unwrap_or_else(|| "auto".into());
+            v.audio_devices = p
+                .get_string("audio-device-list")
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|d| d.as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|d| {
+                    Some((
+                        d["name"].as_str()?.to_string(),
+                        d["description"]
+                            .as_str()
+                            .unwrap_or("Audio output")
+                            .to_string(),
+                    ))
+                })
+                .collect();
+        }
+        let sid = v.item.server_id.clone();
+        let iid = v.item.id.clone();
+        let parent = v.item.parent_id.clone();
+        let show = v.item.grandparent_id.clone();
+        let episode = v.item.media_type == MediaType::Episode;
+        let bif_url = v.session.scrub_bif_url.clone();
+        let generation = self.playback_generation;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let task = tk.spawn(async move {
+                let mut queue = Vec::new();
+                if episode
+                    && let Some(parent) = parent
+                    && let Ok(season) = engine.get_media_overview(sid.clone(), parent.clone()).await
+                {
+                    queue = season.children;
+                    if let Some(show) = show
+                        && let Ok(series) = engine.get_media_overview(sid.clone(), show).await
+                        && let Some(idx) = series.children.iter().position(|s| s.id == parent)
+                    {
+                        if idx > 0
+                            && let Ok(previous) = engine
+                                .get_media_overview(
+                                    sid.clone(),
+                                    series.children[idx - 1].id.clone(),
+                                )
+                                .await
+                        {
+                            let mut items = previous.children;
+                            items.extend(queue);
+                            queue = items;
+                        }
+                        if let Some(next) = series.children.get(idx + 1)
+                            && let Ok(next) = engine.get_media_overview(sid, next.id.clone()).await
+                        {
+                            queue.extend(next.children);
+                        }
+                    }
+                }
+                queue
+            });
+            if let Ok(queue) = task.await {
+                let _ = weak.update(cx, |app, cx| {
+                    if app.playback_generation != generation {
+                        return;
+                    }
+                    if let Some(v) = &mut app.active_video {
+                        if let Some(idx) = queue.iter().position(|i| i.id == iid) {
+                            v.session.next_item = queue.get(idx + 1).cloned();
+                        }
+                        v.queue = queue;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        if self.settings.shader_preset != "none" {
+            let preset = self.settings.shader_preset.clone();
+            self.video_apply_shader(&preset, cx);
+        }
+        if let Some(url) = bif_url {
+            let tk = self.tokio.clone();
+            cx.spawn(async move |weak, cx| {
+                let index = tk
+                    .spawn(async move {
+                        let client = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(12))
+                            .build()
+                            .ok()?;
+                        let mut response =
+                            client.get(url).send().await.ok()?.error_for_status().ok()?;
+                        if response
+                            .content_length()
+                            .is_some_and(|n| n > 32 * 1024 * 1024)
+                        {
+                            return None;
+                        }
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = response.chunk().await.ok()? {
+                            if bytes.len() + chunk.len() > 32 * 1024 * 1024 {
+                                return None;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        crate::playback::BifIndex::parse(bytes).map(Arc::new)
+                    })
+                    .await;
+                let _ = weak.update(cx, |app, _| {
+                    if app.playback_generation == generation
+                        && let Some(v) = &mut app.active_video
+                    {
+                        v.bif = index.ok().flatten();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn remember_video_tracks(&self) {
+        if !self.settings.remember_tracks_per_title {
+            return;
+        }
+        if let Some(v) = &self.active_video {
+            let key = format!(
+                "{}::{}",
+                v.item.server_id,
+                v.item.grandparent_id.as_deref().unwrap_or(&v.item.id)
+            );
+            let _ = self.engine.save_scoped_track_pref(ScopedTrackPref {
+                item_key: key,
+                audio_stream_id: v.selected_audio_id.clone(),
+                subtitle_stream_id: Some(
+                    v.selected_subtitle_id
+                        .clone()
+                        .unwrap_or_else(|| "off".into()),
+                ),
+                audio_delay_ms: v.audio_delay_ms,
+                subtitle_delay_ms: v.subtitle_delay_ms,
+            });
+        }
+    }
+
+    pub fn video_set_zoom(&mut self, scale: f64, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.zoom = scale.clamp(0.5, 3.0);
+            Self::set_video_toast(v, format!("Zoom {}%", (v.zoom * 100.0).round() as i32));
+            cx.notify();
+        }
+    }
+    pub fn video_set_fit(&mut self, fit: VideoFit, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.fit_mode = fit;
+            if let Some(p) = &v.player {
+                p.set_stretch(fit == VideoFit::Stretch);
+                p.set_double("panscan", if fit == VideoFit::Fill { 1.0 } else { 0.0 });
+                p.invalidate_frame();
+            }
+            cx.notify();
+        }
+    }
+    pub fn video_set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        if !self.can_control_video() {
+            return;
+        }
+        if let Some(v) = &mut self.active_video {
+            v.speed = speed.clamp(0.25, 3.0);
+            if let Some(p) = &v.player {
+                p.set_double("speed", v.speed);
+            }
+            Self::set_video_toast(v, format!("Speed {}x", v.speed));
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|r| r.is_connected && r.can_control)
+            {
+                self.engine.wt_set_rate(v.speed);
+            }
+            cx.notify();
+        }
+    }
+    pub fn video_set_sync(&mut self, subtitle: bool, value: i32, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            let value = value.clamp(-10_000, 10_000);
+            if subtitle {
+                v.subtitle_delay_ms = value;
+            } else {
+                v.audio_delay_ms = value;
+            }
+            if let Some(p) = &v.player {
+                p.set_double(
+                    if subtitle { "sub-delay" } else { "audio-delay" },
+                    value as f64 / 1000.0,
+                );
+            }
+            self.remember_video_tracks();
+            cx.notify();
+        }
+    }
+    pub fn video_sleep_timer(&mut self, minutes: Option<u64>, end: bool, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.sleep_deadline = minutes.map(|m| Instant::now() + Duration::from_secs(m * 60));
+            v.sleep_at_end = end;
+            Self::set_video_toast(
+                v,
+                if end {
+                    "Sleep at end of video".into()
+                } else {
+                    minutes
+                        .map(|m| format!("Sleep in {m} minutes"))
+                        .unwrap_or("Sleep timer off".into())
+                },
+            );
+            cx.notify();
+        }
+    }
+    pub fn video_cancel_auto_skip(&mut self, dismiss: bool, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            if let Some(key) = &v.active_skip_key {
+                v.cancelled_auto_skip.insert(key.clone());
+                if dismiss {
+                    v.dismissed_skips.insert(key.clone());
+                    v.active_skip = None;
+                }
+            }
+            v.auto_skip_started_epoch_ms = None;
+            if let Some(prompt) = &mut v.active_skip {
+                prompt.mode = SkipMode::ShowButton;
+                prompt.auto_skip_countdown = None;
+            }
+            cx.notify();
+        }
+    }
+    pub fn video_step_chapter(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(v) = &self.active_video {
+            let index = v
+                .session
+                .chapters
+                .partition_point(|c| c.start_ms <= v.current_time_ms)
+                .saturating_sub(1);
+            let target = if delta < 0
+                && v.current_time_ms
+                    - v.session
+                        .chapters
+                        .get(index)
+                        .map(|c| c.start_ms)
+                        .unwrap_or(0)
+                    > 3_000
+            {
+                v.session.chapters.get(index)
+            } else {
+                v.session.chapters.get(index.saturating_add_signed(delta))
+            }
+            .map(|c| c.start_ms);
+            if let Some(target) = target {
+                self.video_seek_to_ms(target, cx);
+            }
+        }
+    }
+    pub fn video_step_episode(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_control_video() {
+            return;
+        }
+        if let Some(v) = &self.active_video {
+            let next = v
+                .queue
+                .iter()
+                .position(|i| i.id == v.item.id)
+                .and_then(|i| i.checked_add_signed(delta))
+                .and_then(|i| v.queue.get(i))
+                .cloned()
+                .or_else(|| {
+                    if delta > 0 {
+                        v.session.next_item.clone()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(next) = next {
+                self.play_item(next, None, window, cx);
+            }
+        }
+    }
+    pub fn video_change_quality(
+        &mut self,
+        quality: TranscodeQuality,
+        version: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = &self.active_video else {
+            return;
+        };
+        if v.session.is_offline {
+            return;
+        }
+        self.playback_restore = Some(PlaybackRestore {
+            server_id: v.item.server_id.clone(),
+            item_id: v.item.id.clone(),
+            position_ms: v.current_time_ms,
+            playing: v.is_playing,
+            volume: v.volume,
+            muted: v.is_muted,
+            speed: v.speed,
+            zoom: v.zoom,
+            fit: v.fit_mode,
+            audio_delay_ms: v.audio_delay_ms,
+            subtitle_delay_ms: v.subtitle_delay_ms,
+            subtitle_position: v.subtitle_position,
+            sleep_deadline: v.sleep_deadline,
+            sleep_at_end: v.sleep_at_end,
+        });
+        let item = v.item.clone();
+        let version = version.or_else(|| Some(v.session.version_id.clone()));
+        self.settings.transcode_quality = quality;
+        self.persist_settings(cx);
+        self.play_item(item, version, window, cx);
+    }
+
+    pub fn video_hover_seek(
+        &mut self,
+        x: gpui::Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = &mut self.active_video else {
+            return;
+        };
+        let Some(bounds) = *v.scrub_bounds.lock().unwrap() else {
+            return;
+        };
+        let width: f32 = bounds.size.width.into();
+        let offset: f32 = (x - bounds.origin.x).into();
+        let position = (offset / width.max(1.0)).clamp(0.0, 1.0) as f64 * v.duration_ms as f64;
+        v.seek_preview_ms = Some(position as i64);
+        v.seek_preview_x = x.into();
+        let Some(bif) = v.bif.clone() else {
+            cx.notify();
+            return;
+        };
+        let (index, _) = bif.frame(position as i64);
+        if v.bif_preview_index == Some(index) {
+            cx.notify();
+            return;
+        }
+        v.bif_preview_index = Some(index);
+        let generation = self.playback_generation;
+        let tk = self.tokio.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let image = tk
+                .spawn_blocking(move || {
+                    let (_, jpeg) = bif.frame(position as i64);
+                    velorra::decode_to_bgra_render_image(jpeg)
+                })
+                .await
+                .ok()
+                .flatten();
+            let _ = weak.update_in(cx, |app, window, cx| {
+                if app.playback_generation != generation {
+                    return;
+                }
+                if let Some(v) = &mut app.active_video
+                    && v.bif_preview_index == Some(index)
+                {
+                    if let Some(old) = v.bif_preview.take() {
+                        let _ = window.drop_image(old);
+                    }
+                    v.bif_preview = image;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn video_surface_click(
+        &mut self,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if count >= 2 {
+            if let Some(v) = &mut self.active_video {
+                v.pending_surface_click = None;
+            }
+            window.toggle_fullscreen();
+            self.video_touch_hud(cx);
+            return;
+        }
+        if self.active_video.as_ref().is_some_and(|v| {
+            v.panel.is_some() || v.show_audio_menu || v.show_sub_menu || v.show_chapters_menu
+        }) {
+            self.close_player_menus(cx);
+            return;
+        }
+        let token = Instant::now();
+        let generation = self.playback_generation;
+        if let Some(v) = &mut self.active_video {
+            v.pending_surface_click = Some(token);
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.playback_generation == generation
+                    && app
+                        .active_video
+                        .as_ref()
+                        .is_some_and(|v| v.pending_surface_click == Some(token))
+                {
+                    app.video_toggle_play_pause(cx);
+                    if let Some(v) = &mut app.active_video {
+                        v.pending_surface_click = None;
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn tick_player_controls(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(video) = &mut self.active_video
+            && let Some(feedback) = video.playback_feedback
+        {
+            if feedback.started.elapsed() >= Duration::from_millis(650) {
+                video.playback_feedback = None;
+            }
+            // Animate even when the paused video is not producing frames.
+            cx.notify();
+        }
+        let expired = self.active_video.as_ref().is_some_and(|v| {
+            v.sleep_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        });
+        if expired {
+            let playing = self.active_video.as_ref().is_some_and(|v| v.is_playing);
+            if playing {
+                self.video_toggle_play_pause(cx);
+            }
+            if let Some(v) = &mut self.active_video {
+                v.sleep_deadline = None;
+                Self::set_video_toast(v, "Sleep timer finished");
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_screenshot(&mut self, cx: &mut Context<Self>) {
+        let Some(frame) = self
+            .active_video
+            .as_ref()
+            .and_then(|v| v.current_frame.clone())
+        else {
+            return;
+        };
+        let directory = if std::env::var_os("CINLUM_DATA_DIR").is_some() {
+            crate::resolve_data_dir().join("screenshots")
+        } else {
+            directories::UserDirs::new()
+                .and_then(|d| d.picture_dir().map(|p| p.join("Cinlum")))
+                .unwrap_or_else(|| crate::resolve_data_dir().join("screenshots"))
+        };
+        let path = directory.join(crate::theme::screenshot_file_name(
+            &jiff::ZonedDateTime::now(),
+        ));
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = tk
+                .spawn_blocking(move || -> anyhow::Result<_> {
+                    std::fs::create_dir_all(&directory)?;
+                    let size = frame.size(0);
+                    let mut pixels = frame
+                        .as_bytes(0)
+                        .ok_or_else(|| anyhow::anyhow!("No frame available"))?
+                        .to_vec();
+                    for p in pixels.as_chunks_mut::<4>().0 {
+                        p.swap(0, 2);
+                    }
+                    image::save_buffer(
+                        &path,
+                        &pixels,
+                        size.width.0 as u32,
+                        size.height.0 as u32,
+                        image::ColorType::Rgba8,
+                    )?;
+                    Ok(path)
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(path)) => {
+                        app.toast = Some(format!("Screenshot saved: {}", path.display()))
+                    }
+                    _ => app.error_banner = Some("Couldn't save screenshot".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn video_search_subtitles(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = &mut self.active_video else {
+            return;
+        };
+        if v.subtitle_search_busy {
+            return;
+        }
+        v.subtitle_search_busy = true;
+        v.subtitle_search_error = None;
+        let sid = v.item.server_id.clone();
+        let iid = v.item.id.clone();
+        let language = self
+            .subtitle_language_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let query = self.subtitle_query_input.read(cx).text().trim().to_string();
+        let generation = self.playback_generation;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = tk
+                .spawn(async move {
+                    engine
+                        .search_online_subtitles(
+                            sid,
+                            iid,
+                            language,
+                            (!query.is_empty()).then_some(query),
+                        )
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.playback_generation != generation {
+                    return;
+                }
+                if let Some(v) = &mut app.active_video {
+                    v.subtitle_search_busy = false;
+                    match result {
+                        Ok(Ok(rows)) => v.online_subtitles = rows,
+                        Ok(Err(e)) => v.subtitle_search_error = Some(e.to_string()),
+                        Err(e) => v.subtitle_search_error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn video_download_subtitle(
+        &mut self,
+        subtitle: SubtitleSearchResult,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = &mut self.active_video else {
+            return;
+        };
+        if v.subtitle_search_busy {
+            return;
+        }
+        v.subtitle_search_busy = true;
+        let sid = v.item.server_id.clone();
+        let iid = v.item.id.clone();
+        let version = v.session.version_id.clone();
+        let old: Vec<_> = v
+            .session
+            .subtitle_streams
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let generation = self.playback_generation;
+        cx.spawn(async move |weak, cx| {
+            let result = tk
+                .spawn(async move {
+                    engine
+                        .download_online_subtitle(sid.clone(), iid.clone(), subtitle.download_key)
+                        .await?;
+                    let detail = engine.get_media_playback_detail(sid, iid).await?;
+                    let streams = detail
+                        .versions
+                        .iter()
+                        .find(|v| v.id == version)
+                        .or_else(|| detail.versions.first())
+                        .map(|v| {
+                            v.streams
+                                .iter()
+                                .filter(|s| s.kind == cinlum_core::StreamKind::Subtitle)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let chosen = streams.iter().find(|s| !old.contains(&s.id)).cloned();
+                    Ok::<_, cinlum_core::CinlumError>((streams, chosen))
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.playback_generation != generation {
+                    return;
+                }
+                if let Some(v) = &mut app.active_video {
+                    v.subtitle_search_busy = false;
+                    match result {
+                        Ok(Ok((streams, chosen))) => {
+                            v.session.subtitle_streams = streams;
+                            if let Some(chosen) = chosen {
+                                app.video_select_subtitle(Some(chosen), cx);
+                            } else {
+                                app.toast =
+                                    Some("Subtitle downloaded. Select it from Subtitles.".into());
+                            }
+                        }
+                        Ok(Err(e)) => v.subtitle_search_error = Some(e.to_string()),
+                        Err(e) => v.subtitle_search_error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl CinlumApp {
+    pub fn video_return_from_pip(&mut self, cx: &mut Context<Self>) {
+        let Some(pip) = self.pip_window.take() else {
+            return;
+        };
+        self.pip_closed_subscription = None;
+        if let Some(video) = &mut self.active_video {
+            video.show_controls = true;
+            video.last_interaction = Instant::now();
+            video.pending_surface_click = None;
+            // A paused video also needs a fresh frame at the restored window size.
+            if let Some(player) = &video.player {
+                player.invalidate_frame();
+            }
+        }
+        let main = self.main_window;
+        cx.defer(move |cx| {
+            let _ = pip.update(cx, |view, window, _| {
+                view.release_frame(window);
+                window.remove_window();
+            });
+            let _ = main.update(cx, |_, window, _| {
+                crate::views::floating_player::show_main_window(window);
+            });
+        });
+        cx.notify();
+    }
+
+    pub fn video_toggle_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pip_window.is_some() {
+            self.video_return_from_pip(cx);
+            return;
+        }
+        if self.pip_opening {
+            return;
+        }
+        self.close_player_menus(cx);
+        self.mini_player = None;
+        let Some(video) = &mut self.active_video else {
+            return;
+        };
+        let item_key = (video.item.server_id.clone(), video.item.id.clone());
+        let frame = video.current_frame.clone();
+        let playing = video.is_playing;
+        let zoom = video.zoom;
+        let fit = video.fit_mode;
+        video.pending_surface_click = None;
+        video.seek_dragging = false;
+        video.volume_dragging = false;
+        if let Some(player) = &video.player {
+            player.invalidate_frame();
+        }
+        let entity = cx.entity();
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                window.display(cx).map(|display| display.id()),
+                gpui::size(gpui::px(480.0), gpui::px(270.0)),
+                cx,
+            ))),
+            window_min_size: Some(gpui::size(gpui::px(320.0), gpui::px(180.0))),
+            display_id: window.display(cx).map(|display| display.id()),
+            ..velorra::floating_window_options()
+        };
+        self.pip_opening = true;
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                crate::views::player::FloatingPlayer::new(
+                    entity, frame, playing, zoom, fit, window, cx,
+                )
+            })
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = opening.await;
+            let _ = weak.update_in(cx, |app, window, cx| {
+                app.pip_opening = false;
+                match result {
+                    Ok(handle) => {
+                        if app
+                            .active_video
+                            .as_ref()
+                            .map(|video| (&video.item.server_id, &video.item.id))
+                            != Some((&item_key.0, &item_key.1))
+                        {
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |view, window, _| {
+                                    view.release_frame(window);
+                                    window.remove_window();
+                                });
+                            });
+                            return;
+                        }
+                        app.pip_window = Some(handle);
+                        let entity = cx.entity().downgrade();
+                        app.pip_closed_subscription =
+                            Some(cx.on_window_closed(move |cx, closed| {
+                                if closed == handle.window_id() {
+                                    let entity = entity.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = entity.update(cx, |app, cx| {
+                                            if app.pip_window == Some(handle) {
+                                                app.video_return_from_pip(cx);
+                                            }
+                                        });
+                                    });
+                                }
+                            }));
+                        if let Some(frame) = app
+                            .active_video
+                            .as_ref()
+                            .and_then(|video| video.current_frame.clone())
+                        {
+                            let _ = window.drop_image(frame);
+                        }
+                        crate::views::floating_player::hide_main_window(window);
+                    }
+                    Err(error) => {
+                        app.error_banner = Some(format!("Couldn't open mini player: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl CinlumApp {
+    pub fn can_control_video(&self) -> bool {
+        self.secondary
+            .wt_state
+            .as_ref()
+            .is_none_or(|r| !r.is_connected || r.can_control)
+    }
+    pub fn run_player_action(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            "play_pause" => self.video_toggle_play_pause(cx),
+            "seek_forward" => self.video_seek_relative(10.0, cx),
+            "seek_backward" => self.video_seek_relative(-10.0, cx),
+            "volume_up" => self.video_adjust_volume(0.1, cx),
+            "volume_down" => self.video_adjust_volume(-0.1, cx),
+            "mute" => self.video_toggle_mute(cx),
+            "fullscreen" => {
+                if self.mini_player.is_some() {
+                    self.video_toggle_mini_player(window, cx);
+                }
+                window.toggle_fullscreen();
+            }
+            "skip_marker" => self.video_skip_active_marker(cx),
+            "zoom_in" | "zoom_out" | "zoom_reset" => {
+                let old = self.active_video.as_ref().map(|v| v.zoom).unwrap_or(1.0);
+                self.video_set_zoom(
+                    match action {
+                        "zoom_in" => old + 0.1,
+                        "zoom_out" => old - 0.1,
+                        _ => 1.0,
+                    },
+                    cx,
+                );
+            }
+            "speed_up" | "speed_down" => {
+                let speed = self.active_video.as_ref().map(|v| v.speed).unwrap_or(1.0);
+                self.video_set_speed(speed + if action == "speed_up" { 0.25 } else { -0.25 }, cx);
+            }
+            "cycle_audio" => {
+                if let Some(v) = &self.active_video
+                    && !v.session.audio_streams.is_empty()
+                {
+                    let idx = v
+                        .session
+                        .audio_streams
+                        .iter()
+                        .position(|s| Some(&s.id) == v.selected_audio_id.as_ref())
+                        .map(|i| (i + 1) % v.session.audio_streams.len())
+                        .unwrap_or(0);
+                    let stream = v.session.audio_streams[idx].clone();
+                    self.video_select_audio(stream.id, idx, stream.display_title, cx);
+                }
+            }
+            "cycle_subtitles" => {
+                if let Some(v) = &self.active_video {
+                    let next =
+                        match v.selected_subtitle_id.as_ref().and_then(|id| {
+                            v.session.subtitle_streams.iter().position(|s| &s.id == id)
+                        }) {
+                            Some(i) => v.session.subtitle_streams.get(i + 1).cloned(),
+                            None => v.session.subtitle_streams.first().cloned(),
+                        };
+                    self.video_select_subtitle(next, cx);
+                }
+            }
+            "pip" => self.video_toggle_pip(window, cx),
+            "screenshot" => self.video_screenshot(cx),
+            "next_episode" => self.video_step_episode(1, window, cx),
+            "previous_episode" => self.video_step_episode(-1, window, cx),
+            "next_chapter" => self.video_step_chapter(1, cx),
+            "previous_chapter" => self.video_step_chapter(-1, cx),
+            _ => {}
+        }
+        self.video_touch_hud(cx);
+    }
+}
+
+impl CinlumApp {
+    pub fn video_apply_shader(&mut self, preset: &str, cx: &mut Context<Self>) {
+        let Some(v) = &mut self.active_video else {
+            return;
+        };
+        let Some(player) = &v.player else {
+            return;
+        };
+        if !player.supports_shaders() {
+            Self::set_video_toast(v, "GPU shaders are unavailable on this renderer");
+            cx.notify();
+            return;
+        }
+        let files: &[&str] = match preset {
+            "anime4k_fast" => &[
+                "anime4k/Anime4K_Clamp_Highlights.glsl",
+                "anime4k/Anime4K_Restore_CNN_M.glsl",
+                "anime4k/Anime4K_Upscale_CNN_x2_M.glsl",
+            ],
+            "anime4k_hq" => &[
+                "anime4k/Anime4K_Clamp_Highlights.glsl",
+                "anime4k/Anime4K_Restore_CNN_VL.glsl",
+                "anime4k/Anime4K_Upscale_CNN_x2_VL.glsl",
+            ],
+            "artcnn" => &["artcnn/ArtCNN_C4F16.glsl"],
+            "nvscaler" => &["nvscaler/NVScaler.glsl"],
+            _ => &[],
+        };
+        let root = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        let candidates: Vec<_> = root
+            .iter()
+            .flat_map(|p| [p.join("../Resources/shaders"), p.join("shaders")])
+            .chain(std::iter::once(
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/shaders"),
+            ))
+            .collect();
+        let root = candidates
+            .into_iter()
+            .find(|p| files.iter().all(|f| p.join(f).is_file()));
+        let Some(root) = root else {
+            Self::set_video_toast(v, "Shader resources could not be found");
+            cx.notify();
+            return;
+        };
+        let value = files
+            .iter()
+            .map(|f| root.join(f).to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":");
+        if let Err(error) = player.try_set_string("glsl-shaders", &value) {
+            Self::set_video_toast(v, error.to_string());
+            cx.notify();
+            return;
+        }
+        player.invalidate_frame();
+        self.settings.shader_preset = preset.to_string();
+        self.persist_settings(cx);
+    }
+}

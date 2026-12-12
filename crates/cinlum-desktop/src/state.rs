@@ -1,0 +1,1186 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use cinlum_core::{
+    AdminDashboardSnapshot, AdminManagedUser, AppSettings, CatalogItem, CatalogRow, Chapter,
+    DownloadItem, DvrRecording, Hub, LibrarySection, LiveTvChannel, LyricsLine, MarkerKind,
+    MediaDetail, MediaItem, MediaMarker, PlaybackSessionInfo, RecentWatchRoom, SearchResults,
+    SkipMode, SyncRule, WatchTogetherRoomState,
+};
+use gpui::{Bounds, Pixels, RenderImage};
+
+use crate::mpv::MpvPlayer;
+use crate::theme::{effective_skip_credits, effective_skip_intro, effective_skip_recap};
+
+pub const HOME_CONTINUE_WATCHING_ID: &str = "home:continue_watching";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Home,
+    Discover,
+    Explore,
+    Search,
+    Library {
+        server_id: String,
+        library_id: String,
+    },
+    Playlists,
+    LiveTv,
+    Downloads,
+    WatchTogether,
+    ServerControls {
+        server_id: String,
+    },
+    Settings,
+    MediaDetail {
+        server_id: String,
+        item_id: String,
+    },
+    PersonDetail {
+        key: String,
+    },
+    CatalogDetail {
+        key: String,
+    },
+}
+
+/// Search fallback must not start an unrelated first result or a series instead of its episode.
+pub fn matching_room_item(
+    room: &WatchTogetherRoomState,
+    results: &SearchResults,
+) -> Option<MediaItem> {
+    let candidates: Vec<_> = results.movies.iter().chain(&results.episodes).collect();
+    if let Some(ids) = &room.current_external_ids {
+        let matches: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|item| {
+                let pairs = [
+                    (&ids.imdb, &item.external_ids.imdb),
+                    (&ids.tmdb, &item.external_ids.tmdb),
+                    (&ids.tvdb, &item.external_ids.tvdb),
+                ];
+                pairs.iter().any(|(a, b)| a.is_some() && a == b)
+                    && !pairs
+                        .iter()
+                        .any(|(a, b)| a.is_some() && b.is_some() && a != b)
+            })
+            .collect();
+        if let Some(item) = matches.first() {
+            return Some((*item).clone());
+        }
+    }
+    let matches: Vec<_> = candidates
+        .into_iter()
+        .filter(|item| {
+            room.current_title
+                .as_deref()
+                .is_some_and(|title| item.title.eq_ignore_ascii_case(title))
+                && room.current_year.is_none_or(|year| item.year == Some(year))
+                && room.current_external_ids.as_ref().is_none_or(|ids| {
+                    ![
+                        (&ids.imdb, &item.external_ids.imdb),
+                        (&ids.tmdb, &item.external_ids.tmdb),
+                        (&ids.tvdb, &item.external_ids.tvdb),
+                    ]
+                    .iter()
+                    .any(|(a, b)| a.is_some() && b.is_some() && a != b)
+                })
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum HistoryMode {
+    Record,
+    Preserve,
+}
+
+/// Every route, including direct media-detail links, shares the same Back limit.
+#[derive(Default)]
+pub struct NavigationHistory {
+    destinations: VecDeque<Destination>,
+}
+
+impl NavigationHistory {
+    pub fn transition(&mut self, current: &mut Destination, next: Destination, mode: HistoryMode) {
+        if *current == next {
+            return;
+        }
+        let previous = std::mem::replace(current, next);
+        if matches!(mode, HistoryMode::Record) {
+            self.push(previous);
+        }
+    }
+
+    pub fn push(&mut self, destination: Destination) {
+        if self.destinations.len() == 25 {
+            self.destinations.pop_front();
+        }
+        self.destinations.push_back(destination);
+    }
+
+    pub fn pop(&mut self) -> Option<Destination> {
+        self.destinations.pop_back()
+    }
+
+    pub fn clear(&mut self) {
+        self.destinations.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Destination> + Clone {
+        self.destinations.iter()
+    }
+}
+
+pub fn retain_navigation_views<P, C>(
+    history: &NavigationHistory,
+    current: &Destination,
+    linked_catalog: Option<&str>,
+    people: &mut HashMap<String, P>,
+    catalogs: &mut HashMap<String, C>,
+) {
+    let routes = history.iter().chain(std::iter::once(current));
+    people.retain(|key, _| {
+        routes.clone().any(|route|
+        matches!(route, Destination::PersonDetail { key: route_key } if route_key == key))
+    });
+    catalogs.retain(|key, _| {
+        linked_catalog == Some(key.as_str()) || routes.clone().any(|route|
+        matches!(route, Destination::CatalogDetail { key: route_key } if route_key == key))
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminTab {
+    NowPlaying,
+    Profiles,
+    Libraries,
+    History,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Layout,
+    Servers,
+    Playback,
+    Services,
+    Hotkeys,
+    Data,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerConnectKind {
+    Plex,
+    Jellyfin,
+    Emby,
+}
+
+// Do not include an in-progress authorization in debug/automation output.
+#[derive(Clone)]
+pub struct PendingPlexLink(pub Arc<cinlum_core::engine::PlexLink>);
+
+impl std::fmt::Debug for PendingPlexLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingPlexLink")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ActiveModal {
+    LinkPlexMember(PendingPlexLink),
+    AddServer,
+    ProfileSwitcher,
+    ManageProfilePin {
+        server_id: String,
+        profile_uuid: String,
+        name: String,
+        protected: bool,
+        owner: bool,
+    },
+    EditUserAccess {
+        server_id: String,
+        user: Box<AdminManagedUser>,
+        enabled_sections: HashSet<i64>,
+        allow_sync: bool,
+        allow_channels: bool,
+        allow_tuners: bool,
+        allow_camera_upload: bool,
+        allow_subtitle_admin: bool,
+    },
+    CreateManagedUser {
+        server_id: String,
+        sections: Vec<cinlum_core::AdminSectionAccess>,
+        selected_sections: HashSet<i64>,
+    },
+    ConfirmTerminateSession {
+        server_id: String,
+        session_id: String,
+        user_name: String,
+        title: String,
+    },
+    ConfirmDeleteManagedUser {
+        server_id: String,
+        user_id: String,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSkipPrompt {
+    pub label: String,
+    pub target_ms: i64,
+    pub kind: MarkerKind,
+    pub mode: SkipMode,
+    pub auto_skip_countdown: Option<u16>,
+}
+
+#[allow(dead_code)]
+pub struct ActiveVideoState {
+    pub transitioning: bool,
+    pub menu_trigger: Option<&'static str>,
+    pub menu_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub item: MediaItem,
+    pub detail: Option<MediaDetail>,
+    pub session: PlaybackSessionInfo,
+    pub player: Option<Arc<MpvPlayer>>,
+    pub current_frame: Option<Arc<RenderImage>>,
+    pub current_time_ms: i64,
+    pub duration_ms: i64,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub volume: f64,
+    pub is_muted: bool,
+    pub speed: f64,
+    pub zoom: f64,
+    pub fit_mode: VideoFit,
+    pub panel: Option<PlayerPanel>,
+    pub audio_delay_ms: i32,
+    pub subtitle_delay_ms: i32,
+    pub subtitle_position: i32,
+    pub audio_devices: Vec<(String, String)>,
+    pub audio_device: String,
+    pub queue: Vec<MediaItem>,
+    pub sleep_deadline: Option<Instant>,
+    pub sleep_at_end: bool,
+    pub pending_surface_click: Option<Instant>,
+    pub next_up_cancelled: bool,
+    pub buffered_until_ms: i64,
+    pub active_skip_key: Option<String>,
+    pub cancelled_auto_skip: HashSet<String>,
+    pub dismissed_skips: HashSet<String>,
+    pub seek_dragging: bool,
+    pub volume_dragging: bool,
+    pub seek_preview_ms: Option<i64>,
+    pub seek_preview_x: f32,
+    pub bif: Option<std::sync::Arc<crate::playback::BifIndex>>,
+    pub bif_preview_index: Option<usize>,
+    pub bif_preview: Option<Arc<RenderImage>>,
+    pub online_subtitles: Vec<cinlum_core::SubtitleSearchResult>,
+    pub subtitle_search_busy: bool,
+    pub subtitle_search_error: Option<String>,
+    pub selected_audio_id: Option<String>,
+    pub selected_subtitle_id: Option<String>,
+    pub show_controls: bool,
+    pub show_audio_menu: bool,
+    pub show_sub_menu: bool,
+    pub show_chapters_menu: bool,
+    pub last_interaction: Instant,
+    pub playback_feedback: Option<PlaybackFeedback>,
+    pub osd_toast: Option<String>,
+    pub toast_expires_at: Option<Instant>,
+    pub scrub_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub volume_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub error: Option<String>,
+    pub last_reported_ms: i64,
+    pub ended_notified: bool,
+    pub active_skip: Option<ActiveSkipPrompt>,
+    pub auto_skip_started_epoch_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PlaybackFeedback {
+    pub playing: bool,
+    pub started: Instant,
+}
+
+#[allow(dead_code)]
+pub struct ActiveAudioState {
+    pub queue: Vec<MediaItem>,
+    pub current_index: usize,
+    pub player: Option<Arc<MpvPlayer>>,
+    pub current_time_ms: i64,
+    pub duration_ms: i64,
+    pub is_playing: bool,
+    pub lyrics: Vec<LyricsLine>,
+    pub show_lyrics: bool,
+    pub last_reported_ms: i64,
+    pub error: Option<String>,
+}
+
+impl ActiveAudioState {
+    pub fn current_track(&self) -> Option<&MediaItem> {
+        self.queue.get(self.current_index)
+    }
+}
+
+/// Server reachability entry — we only surface errors when a server is unreachable (never noisy "Online" pills).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct ServerStatus {
+    pub server_id: String,
+    pub server_name: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LibraryViewState {
+    pub server_id: String,
+    pub library_id: String,
+    pub title: String,
+    pub items: crate::library_cache::LibraryItems,
+    pub is_loading: bool,
+    pub has_snapshot: bool,
+    pub is_refreshing: bool,
+    pub from_cache: bool,
+    pub refresh_error: Option<String>,
+    pub sort_by: String,
+    pub sort_desc: bool,
+    pub unwatched_only: bool,
+    pub collections_mode: bool,
+    pub folder_mode: bool,
+    pub letter: Option<String>,
+    pub total_count: Option<i32>,
+    pub error: Option<String>,
+}
+
+impl Default for LibraryViewState {
+    fn default() -> Self {
+        Self {
+            server_id: String::new(),
+            library_id: String::new(),
+            title: String::new(),
+            items: Default::default(),
+            is_loading: false,
+            has_snapshot: false,
+            is_refreshing: false,
+            from_cache: false,
+            refresh_error: None,
+            sort_by: "title".into(),
+            sort_desc: false,
+            unwatched_only: false,
+            collections_mode: false,
+            folder_mode: false,
+            letter: None,
+            total_count: None,
+            error: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct DetailViewState {
+    pub server_id: String,
+    pub item_id: String,
+    pub detail: Option<MediaDetail>,
+    pub is_loading: bool,
+    pub error: Option<String>,
+    pub selected_season_id: Option<String>,
+    pub episodes: Vec<MediaItem>,
+    pub available_copies: Vec<cinlum_core::ServerCopyRef>,
+    pub playback_choices: Vec<DetailPlaybackChoice>,
+    pub selected_playback: Option<DetailPlaybackChoice>,
+    pub playback_chosen_by_user: bool,
+    pub version_menu_open: bool,
+    pub catalog_key: Option<String>,
+    pub copies_loading_started: bool,
+    pub copy_badges: HashMap<(String, String), cinlum_core::MediaBadges>,
+}
+
+pub fn media_copy_ref(item: &MediaItem) -> cinlum_core::ServerCopyRef {
+    cinlum_core::ServerCopyRef {
+        library_title: item.library_title.clone(),
+        server_id: item.server_id.clone(),
+        server_name: item.server_name.clone(),
+        item_id: item.id.clone(),
+        resolution: item.badges.resolution.clone(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DetailPlaybackChoice {
+    pub copy: cinlum_core::ServerCopyRef,
+    pub version_id: Option<String>,
+    pub resolution: Option<String>,
+    pub format: String,
+}
+
+impl DetailPlaybackChoice {
+    pub fn item(&self, metadata: &MediaItem) -> MediaItem {
+        let mut item = metadata.clone();
+        item.server_id = self.copy.server_id.clone();
+        item.id = self.copy.item_id.clone();
+        item.server_name = self.copy.server_name.clone();
+        item.library_title = self.copy.library_title.clone();
+        item.badges.resolution = self.resolution.clone();
+        item.alternate_copies.clear();
+        item
+    }
+
+    pub fn label(&self) -> String {
+        let resolution = self
+            .resolution
+            .as_deref()
+            .map(|r| match r.to_ascii_lowercase().as_str() {
+                "4k" | "2160" | "2160p" => "4K".into(),
+                "1080" => "1080p".into(),
+                "720" => "720p".into(),
+                _ => r.to_uppercase(),
+            })
+            .unwrap_or_else(|| "Original".into());
+        format!(
+            "{} · {resolution}",
+            self.copy
+                .library_title
+                .as_deref()
+                .unwrap_or(&self.copy.server_name)
+        )
+    }
+
+    pub fn same_choice(&self, other: &Self) -> bool {
+        self.copy.server_id == other.copy.server_id
+            && self.copy.item_id == other.copy.item_id
+            && self.version_id == other.version_id
+    }
+}
+
+impl DetailViewState {
+    pub fn set_copy_versions(
+        &mut self,
+        copy: cinlum_core::ServerCopyRef,
+        versions: &[cinlum_core::MediaVersion],
+    ) {
+        let same_copy = |c: &DetailPlaybackChoice| {
+            c.copy.server_id == copy.server_id && c.copy.item_id == copy.item_id
+        };
+        self.playback_choices.retain(|c| !same_copy(c));
+        if versions.is_empty() {
+            self.playback_choices.push(DetailPlaybackChoice {
+                resolution: copy.resolution.clone(),
+                copy,
+                version_id: None,
+                format: String::new(),
+            });
+        } else {
+            self.playback_choices.extend(versions.iter().map(|version| {
+                DetailPlaybackChoice {
+                    copy: copy.clone(),
+                    version_id: Some(version.id.clone()),
+                    resolution: version.video_resolution.clone().or(copy.resolution.clone()),
+                    format: [version.video_codec.as_deref(), version.container.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                        .to_uppercase(),
+                }
+            }));
+        }
+        self.playback_choices.sort_by_key(|c| {
+            (
+                std::cmp::Reverse(cinlum_core::services::versions::resolution_rank(
+                    c.resolution.as_deref(),
+                )),
+                c.copy.library_title.clone(),
+                c.copy.server_id.clone(),
+                c.copy.item_id.clone(),
+                c.version_id.clone(),
+            )
+        });
+        if !self.playback_chosen_by_user {
+            self.selected_playback = self
+                .playback_choices
+                .iter()
+                .enumerate()
+                .max_by_key(|(index, choice)| {
+                    (
+                        cinlum_core::services::versions::resolution_rank(
+                            choice.resolution.as_deref(),
+                        ),
+                        std::cmp::Reverse(*index),
+                    )
+                })
+                .map(|(_, choice)| choice.clone());
+        } else if let Some(selected) = &self.selected_playback {
+            // Replace an unresolved copy with its preferred file, without changing a manual library choice.
+            if selected.version_id.is_none() {
+                self.selected_playback = self
+                    .playback_choices
+                    .iter()
+                    .filter(|c| {
+                        c.copy.server_id == selected.copy.server_id
+                            && c.copy.item_id == selected.copy.item_id
+                    })
+                    .max_by_key(|c| {
+                        cinlum_core::services::versions::resolution_rank(c.resolution.as_deref())
+                    })
+                    .cloned();
+            } else if let Some(refreshed) = self
+                .playback_choices
+                .iter()
+                .find(|c| c.same_choice(selected))
+            {
+                self.selected_playback = Some(refreshed.clone());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlexAuthFlow {
+    pub auth_url: Option<String>,
+    pub is_polling: bool,
+    pub status: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SecondaryData {
+    pub playlists: Vec<MediaItem>,
+    pub explore_rows: Vec<CatalogRow>,
+    pub catalog_search: Vec<CatalogItem>,
+    pub catalog_search_loading: bool,
+    pub catalog_search_error: Option<String>,
+    pub search_results: Option<SearchResults>,
+    pub search_query: String,
+    pub search_loading: bool,
+    pub search_error: Option<String>,
+    pub explore_loading: bool,
+    pub explore_loaded: bool,
+    pub explore_error: Option<String>,
+    pub catalog_request_busy: bool,
+    pub live_channels: Vec<LiveTvChannel>,
+    pub dvr_recordings: Vec<DvrRecording>,
+    pub downloads: Vec<DownloadItem>,
+    pub sync_rules: Vec<SyncRule>,
+    pub wt_state: Option<WatchTogetherRoomState>,
+    pub wt_recent: Vec<RecentWatchRoom>,
+    pub admin_snapshot: Option<AdminDashboardSnapshot>,
+    pub admin_loading: bool,
+    pub admin_busy_action: Option<String>,
+    pub admin_status: Option<String>,
+    pub admin_error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PersonViewState {
+    pub detail: cinlum_core::PersonDetail,
+    pub source_server: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CatalogViewState {
+    pub detail: cinlum_core::CatalogDetail,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub watchlist_busy: bool,
+}
+
+/// Separate Home (Continue Watching + per-library Recently Added) vs Discover (recommendations & themed collections).
+pub fn is_home_hub(hub: &Hub) -> bool {
+    let key_l = hub.hub_key.to_lowercase();
+    let id_l = hub.id.to_lowercase();
+    let title_l = hub.title.to_lowercase();
+    id_l.contains("continue")
+        || key_l.contains("continue")
+        || key_l.contains("ondeck")
+        || key_l.starts_with("nextup:")
+        || id_l.starts_with("recent:")
+        || key_l.contains("recentlyadded")
+        || title_l.starts_with("continue watching")
+        || title_l.starts_with("recently added")
+}
+
+pub fn home_section_id(hub: &Hub) -> String {
+    let id_l = hub.id.to_lowercase();
+    if id_l.contains("continue") || hub.title.eq_ignore_ascii_case("Continue Watching") {
+        HOME_CONTINUE_WATCHING_ID.to_string()
+    } else {
+        format!("home:{}", hub.id)
+    }
+}
+
+pub fn ordered_libraries(
+    libraries: &[LibrarySection],
+    settings: &AppSettings,
+) -> Vec<LibrarySection> {
+    let mut order_index: HashMap<&str, usize> = HashMap::new();
+    for (idx, key) in settings.sidebar_library_order.iter().enumerate() {
+        order_index.insert(key.as_str(), idx);
+    }
+    let mut out = libraries.to_vec();
+    out.sort_by(|a, b| {
+        let ka = format!("{}::{}", a.server_id, a.id);
+        let kb = format!("{}::{}", b.server_id, b.id);
+        match (order_index.get(ka.as_str()), order_index.get(kb.as_str())) {
+            (Some(ia), Some(ib)) => ia.cmp(ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        }
+    });
+    out
+}
+
+pub fn visible_sidebar_libraries(
+    libraries: &[LibrarySection],
+    settings: &AppSettings,
+) -> Vec<LibrarySection> {
+    ordered_libraries(libraries, settings)
+        .into_iter()
+        .filter(|lib| {
+            let key = format!("lib::{}::{}", lib.server_id, lib.id);
+            let legacy = format!("{}::{}", lib.server_id, lib.id);
+            !settings.hidden_sidebar_items.contains(&key)
+                && !settings.hidden_sidebar_items.contains(&legacy)
+        })
+        .collect()
+}
+
+pub struct SidebarShortcut {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub destination: Destination,
+}
+
+pub const MAIN_SIDEBAR_SHORTCUTS: &[SidebarShortcut] = &[
+    SidebarShortcut {
+        key: "nav::home",
+        title: "Home",
+        icon: "icons/home.svg",
+        destination: Destination::Home,
+    },
+    SidebarShortcut {
+        key: "nav::search",
+        title: "Search",
+        icon: "icons/search.svg",
+        destination: Destination::Search,
+    },
+    SidebarShortcut {
+        key: "nav::explore",
+        title: "Watchlist",
+        icon: "icons/bookmark.svg",
+        destination: Destination::Explore,
+    },
+];
+pub const PLAYLISTS_SIDEBAR_SHORTCUT: SidebarShortcut = SidebarShortcut {
+    key: "nav::playlists",
+    title: "Playlists",
+    icon: "icons/list-music.svg",
+    destination: Destination::Playlists,
+};
+pub const MORE_SIDEBAR_SHORTCUTS: &[SidebarShortcut] = &[
+    SidebarShortcut {
+        key: "nav::liveTV",
+        title: "Live TV & DVR",
+        icon: "icons/radio.svg",
+        destination: Destination::LiveTv,
+    },
+    SidebarShortcut {
+        key: "nav::downloads",
+        title: "Downloads",
+        icon: "icons/download.svg",
+        destination: Destination::Downloads,
+    },
+    SidebarShortcut {
+        key: "nav::watchTogether",
+        title: "Watch Together",
+        icon: "icons/users.svg",
+        destination: Destination::WatchTogether,
+    },
+    SidebarShortcut {
+        key: "nav::settings",
+        title: "Settings",
+        icon: "icons/settings.svg",
+        destination: Destination::Settings,
+    },
+];
+
+pub fn is_sidebar_item_visible(id: &str, settings: &AppSettings) -> bool {
+    let legacy = id.strip_prefix("nav::");
+    !settings
+        .hidden_sidebar_items
+        .iter()
+        .any(|hidden| hidden == id || Some(hidden.as_str()) == legacy)
+}
+
+pub fn ordered_home_hubs(hubs: &[Hub], settings: &AppSettings) -> Vec<Hub> {
+    let mut order_map: HashMap<&str, usize> = HashMap::new();
+    for (idx, id) in settings.home_section_order.iter().enumerate() {
+        order_map.insert(id.as_str(), idx);
+    }
+    let mut out: Vec<Hub> = hubs
+        .iter()
+        .filter(|h| is_home_hub(h) && !h.items.is_empty())
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let ia = home_section_id(a);
+        let ib = home_section_id(b);
+        match (order_map.get(ia.as_str()), order_map.get(ib.as_str())) {
+            (Some(pa), Some(pb)) => pa.cmp(pb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => {
+                let a_cw = ia == HOME_CONTINUE_WATCHING_ID;
+                let b_cw = ib == HOME_CONTINUE_WATCHING_ID;
+                b_cw.cmp(&a_cw)
+            }
+        }
+    });
+    out
+}
+
+pub fn visible_home_hubs(hubs: &[Hub], settings: &AppSettings) -> Vec<Hub> {
+    ordered_home_hubs(hubs, settings)
+        .into_iter()
+        .filter(|h| {
+            let id = home_section_id(h);
+            !settings.hidden_home_sections.contains(&id)
+        })
+        .collect()
+}
+
+pub fn discover_hubs(hubs: &[Hub]) -> Vec<Hub> {
+    hubs.iter()
+        .filter(|h| !is_home_hub(h) && !h.items.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// Resolve explicit server markers and safe chapter fallbacks using the same rules as Apple.
+pub fn resolve_active_skip(
+    pos_ms: i64,
+    markers: &[MediaMarker],
+    chapters: &[Chapter],
+    duration_ms: i64,
+    is_episode: bool,
+    settings: &AppSettings,
+    skipped: &HashSet<String>,
+) -> Option<(String, ActiveSkipPrompt)> {
+    crate::playback::skip_markers(chapters, markers, duration_ms, is_episode)
+        .into_iter()
+        .find_map(|m| {
+            if pos_ms < m.start_ms || pos_ms >= m.end_ms {
+                return None;
+            }
+            let key = format!("{:?}:{}:{}", m.kind, m.start_ms, m.end_ms);
+            if skipped.contains(&key) {
+                return None;
+            }
+            let (mode, label) = match m.kind {
+                MarkerKind::Intro => (effective_skip_intro(settings), "Skip Intro"),
+                MarkerKind::Recap => (effective_skip_recap(settings), "Skip Recap"),
+                MarkerKind::Credits => (effective_skip_credits(settings), "Skip Credits"),
+                MarkerKind::Commercial => (SkipMode::ShowButton, "Skip Commercials"),
+                MarkerKind::OpeningChapter => (
+                    if effective_skip_intro(settings) == SkipMode::Disabled
+                        && effective_skip_recap(settings) == SkipMode::Disabled
+                    {
+                        SkipMode::Disabled
+                    } else {
+                        SkipMode::ShowButton
+                    },
+                    "Skip Opening",
+                ),
+            };
+            (mode != SkipMode::Disabled).then(|| {
+                (
+                    key,
+                    ActiveSkipPrompt {
+                        label: label.into(),
+                        target_ms: m.end_ms,
+                        kind: m.kind,
+                        mode,
+                        auto_skip_countdown: None,
+                    },
+                )
+            })
+        })
+}
+
+pub use cinlum_core::VideoFit;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayerPanel {
+    Settings,
+    Zoom,
+    Speed,
+    Quality,
+    Sync,
+    Sleep,
+    SubtitleStyle,
+    SubtitleSearch,
+    AudioOutput,
+    Queue,
+    Video,
+    Shortcuts,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_search_requires_a_playable_unambiguous_match() {
+        let item = |id: &str, title: &str| {
+            serde_json::from_value::<MediaItem>(serde_json::json!({
+            "id":id,"server_id":"s","server_name":"s","server_type":"Plex","media_type":"Episode",
+            "title":title,"year":2011,"duration_ms":1000,"view_offset_ms":0,"is_watched":false,
+            "is_favorite":false,"genres":[],"badges":{"is_hdr":false,"is_dolby_vision":false,"is_atmos":false},
+            "external_ids":{},"alternate_copies":[]
+        })).unwrap()
+        };
+        let mut room: WatchTogetherRoomState = serde_json::from_value(serde_json::json!({
+            "room_code":"ABCDEF","formatted_code":"ABC-DEF","relay_name":"test","relay_url":"ws://test",
+            "self_peer_id":"guest","is_connected":true,"is_host":false,"can_control":false,
+            "shared_control":false,"is_locked":false,"phase":"playing","playback_rate":1.0,
+            "local_offset_ms":0,"participants":[],"current_title":"Pilot","current_year":2011,
+            "current_duration_ms":1000,"is_playing":true,"position_ms":0
+        })).unwrap();
+        let mut results = SearchResults {
+            music: vec![],
+            people: vec![],
+            movies: vec![],
+            episodes: vec![item("wrong", "Different"), item("right", "Pilot")],
+            shows: vec![item("show", "Pilot")],
+        };
+        assert_eq!(matching_room_item(&room, &results).unwrap().id, "right");
+        results.episodes.push(item("ambiguous", "Pilot"));
+        assert!(matching_room_item(&room, &results).is_none());
+        let ids = cinlum_core::ExternalIds {
+            imdb: Some("tt123".into()),
+            tmdb: None,
+            tvdb: None,
+            plex_guid: None,
+        };
+        room.current_external_ids = Some(ids.clone());
+        results.episodes[1].external_ids = ids;
+        assert_eq!(matching_room_item(&room, &results).unwrap().id, "right");
+        results.episodes.clear();
+        assert!(
+            matching_room_item(&room, &results).is_none(),
+            "A series result is not the requested episode"
+        );
+    }
+
+    #[test]
+    fn replacing_catalog_with_local_detail_preserves_full_back_history() {
+        let detail = |id: usize| Destination::MediaDetail {
+            server_id: "server".into(),
+            item_id: id.to_string(),
+        };
+        let mut history = NavigationHistory::default();
+        for id in 0..25 {
+            history.push(detail(id));
+        }
+        let mut current = Destination::Home;
+        history.transition(
+            &mut current,
+            Destination::CatalogDetail {
+                key: "catalog".into(),
+            },
+            HistoryMode::Record,
+        );
+        history.transition(&mut current, detail(100), HistoryMode::Preserve);
+        let detail_view = DetailViewState {
+            catalog_key: Some("catalog".into()),
+            ..Default::default()
+        };
+        let payload = Arc::new("watchlist metadata");
+        let mut catalogs = HashMap::from([("catalog".to_string(), payload.clone())]);
+        let mut people: HashMap<String, ()> = HashMap::new();
+        retain_navigation_views(
+            &history,
+            &current,
+            detail_view.catalog_key.as_deref(),
+            &mut people,
+            &mut catalogs,
+        );
+        assert!(Arc::ptr_eq(&catalogs["catalog"], &payload));
+        assert_eq!(current, detail(100));
+        assert_eq!(history.iter().count(), 25);
+        assert_eq!(history.iter().next(), Some(&detail(1)));
+        assert_eq!(history.pop(), Some(Destination::Home));
+        // A Back load also replaces the current detail without a temporary push.
+        let back = history.pop().unwrap();
+        history.transition(&mut current, back, HistoryMode::Preserve);
+        assert_eq!(current, detail(24));
+        assert_eq!(history.iter().count(), 23);
+        assert_eq!(history.iter().next(), Some(&detail(1)));
+    }
+
+    #[test]
+    fn repeated_detail_navigation_releases_unreachable_views_and_bounds_back_history() {
+        let mut history = NavigationHistory::default();
+        let mut people = HashMap::new();
+        let mut catalogs = HashMap::new();
+        let old_payload = Arc::new(());
+        let old_weak = Arc::downgrade(&old_payload);
+        people.insert("old-person".into(), old_payload);
+        catalogs.insert("linked".into(), ());
+        history.push(Destination::PersonDetail {
+            key: "old-person".into(),
+        });
+        for id in 0..200 {
+            history.push(Destination::MediaDetail {
+                server_id: "server".into(),
+                item_id: id.to_string(),
+            });
+        }
+        people.insert("current-person".into(), Arc::new(()));
+        let current = Destination::PersonDetail {
+            key: "current-person".into(),
+        };
+        retain_navigation_views(
+            &history,
+            &current,
+            Some("linked"),
+            &mut people,
+            &mut catalogs,
+        );
+        assert!(
+            old_weak.upgrade().is_none(),
+            "unreachable view data must be released"
+        );
+        assert!(people.contains_key("current-person"));
+        assert!(
+            catalogs.contains_key("linked"),
+            "current media's watchlist state must survive"
+        );
+        assert_eq!(history.iter().count(), 25);
+        for id in (175..200).rev() {
+            assert_eq!(
+                history.pop(),
+                Some(Destination::MediaDetail {
+                    server_id: "server".into(),
+                    item_id: id.to_string()
+                })
+            );
+        }
+        assert!(history.pop().is_none());
+
+        history.push(Destination::PersonDetail {
+            key: "back-person".into(),
+        });
+        history.push(Destination::CatalogDetail {
+            key: "back-catalog".into(),
+        });
+        people.insert("back-person".into(), Arc::new(()));
+        catalogs.insert("back-catalog".into(), ());
+        retain_navigation_views(
+            &history,
+            &current,
+            Some("linked"),
+            &mut people,
+            &mut catalogs,
+        );
+        assert!(people.contains_key("back-person"));
+        assert!(catalogs.contains_key("back-catalog"));
+    }
+
+    #[test]
+    fn playback_preference_and_manual_library_choice_do_not_replace_details() {
+        let copy = |id: &str, resolution: &str| cinlum_core::ServerCopyRef {
+            server_id: "plex".into(),
+            server_name: "Plex".into(),
+            item_id: id.into(),
+            library_title: Some(id.into()),
+            resolution: Some(resolution.into()),
+        };
+        let mut view = DetailViewState {
+            server_id: "plex".into(),
+            item_id: "hd".into(),
+            ..Default::default()
+        };
+        view.set_copy_versions(copy("hd", "1080"), &[]);
+        view.set_copy_versions(copy("uhd", "4k"), &[]);
+        assert_eq!(view.selected_playback.as_ref().unwrap().copy.item_id, "uhd");
+        view.selected_playback = view
+            .playback_choices
+            .iter()
+            .find(|c| c.copy.item_id == "hd")
+            .cloned();
+        view.playback_chosen_by_user = true;
+        let hd_versions = vec![serde_json::from_value(serde_json::json!({
+            "id":"hd-file", "part_id":"part", "title":"1080p", "video_resolution":"1080", "streams":[],
+        })).unwrap()];
+        view.set_copy_versions(copy("hd", "1080"), &hd_versions);
+        view.set_copy_versions(copy("uhd", "4k"), &[]);
+        let selected = view.selected_playback.as_ref().unwrap();
+        assert_eq!(selected.copy.item_id, "hd");
+        assert_eq!(selected.version_id.as_deref(), Some("hd-file"));
+        assert_eq!(
+            (view.server_id.as_str(), view.item_id.as_str()),
+            ("plex", "hd")
+        );
+        assert!(!view.is_loading);
+    }
+
+    #[test]
+    fn sidebar_shortcuts_respect_current_and_legacy_visibility_settings() {
+        let mut settings = AppSettings::default();
+        for shortcut in MAIN_SIDEBAR_SHORTCUTS
+            .iter()
+            .chain(std::iter::once(&PLAYLISTS_SIDEBAR_SHORTCUT))
+            .chain(MORE_SIDEBAR_SHORTCUTS)
+        {
+            assert!(!matches!(
+                shortcut.destination,
+                Destination::ServerControls { .. }
+            ));
+            assert!(is_sidebar_item_visible(shortcut.key, &settings));
+            for key in [shortcut.key, shortcut.key.strip_prefix("nav::").unwrap()] {
+                settings.hidden_sidebar_items = vec![key.to_string()];
+                assert!(!is_sidebar_item_visible(shortcut.key, &settings));
+                assert!(is_sidebar_item_visible("nav::unrelated", &settings));
+            }
+        }
+    }
+
+    #[test]
+    fn resolves_recap_and_opening_chapter_fallback() {
+        let settings = AppSettings {
+            skip_intro_mode: Some(SkipMode::AutoSkip),
+            skip_recap_mode: Some(SkipMode::ShowButton),
+            ..AppSettings::default()
+        };
+
+        let chapters = vec![
+            Chapter {
+                id: "c1".into(),
+                title: "Previously On".into(),
+                start_ms: 0,
+                end_ms: 35_000,
+                thumb_url: None,
+            },
+            Chapter {
+                id: "c2".into(),
+                title: "Intro".into(),
+                start_ms: 35_000,
+                end_ms: 120_000,
+                thumb_url: None,
+            },
+        ];
+
+        let skipped = HashSet::new();
+        let (_, recap) =
+            resolve_active_skip(10_000, &[], &chapters, 1_800_000, true, &settings, &skipped)
+                .unwrap();
+        assert_eq!(recap.label, "Skip Recap");
+        assert_eq!(recap.mode, SkipMode::ShowButton);
+
+        let (_, opening) =
+            resolve_active_skip(50_000, &[], &chapters, 1_800_000, true, &settings, &skipped)
+                .unwrap();
+        assert_eq!(opening.label, "Skip Intro");
+        assert_eq!(opening.mode, SkipMode::AutoSkip);
+    }
+
+    #[test]
+    fn home_and_discover_hubs_are_cleanly_separated() {
+        let make_hub = |id: &str, key: &str, title: &str| Hub {
+            id: id.into(),
+            title: title.into(),
+            hub_key: key.into(),
+            server_id: Some("s1".into()),
+            items: vec![MediaItem {
+                library_title: None,
+                sort_title: None,
+                id: "1".into(),
+                server_id: "s1".into(),
+                server_name: "Streaming".into(),
+                server_type: cinlum_core::ServerType::Plex,
+                media_type: cinlum_core::MediaType::Movie,
+                title: "Item".into(),
+                subtitle: None,
+                summary: None,
+                tagline: None,
+                year: None,
+                rating: None,
+                audience_rating: None,
+                content_rating: None,
+                duration_ms: 1000,
+                view_offset_ms: 0,
+                is_watched: false,
+                is_favorite: false,
+                thumb_url: None,
+                art_url: None,
+                clear_logo_url: None,
+                parent_id: None,
+                parent_title: None,
+                grandparent_id: None,
+                grandparent_title: None,
+                index_number: None,
+                parent_index_number: None,
+                child_count: None,
+                leaf_count: None,
+                viewed_leaf_count: None,
+                studio: None,
+                genres: vec![],
+                badges: cinlum_core::MediaBadges {
+                    resolution: None,
+                    audio_codec: None,
+                    audio_channels: None,
+                    is_hdr: false,
+                    is_dolby_vision: false,
+                    is_atmos: false,
+                },
+                external_ids: cinlum_core::ExternalIds {
+                    imdb: None,
+                    tmdb: None,
+                    tvdb: None,
+                    plex_guid: None,
+                },
+                added_at: None,
+                alternate_copies: vec![],
+            }],
+        };
+
+        let hubs = vec![
+            make_hub(
+                "continue_watching",
+                "/hubs/continueWatching",
+                "Continue Watching",
+            ),
+            make_hub(
+                "recent:s1:5",
+                "/library/sections/5/recentlyAdded",
+                "Recently Added in Filme 4K",
+            ),
+            make_hub(
+                "seasonal:santa",
+                "/hubs/promoted/santa",
+                "Santa's Nice List",
+            ),
+        ];
+
+        let settings = AppSettings::default();
+        let home = visible_home_hubs(&hubs, &settings);
+        let disc = discover_hubs(&hubs);
+        assert_eq!(home.len(), 2);
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].title, "Santa's Nice List");
+    }
+}

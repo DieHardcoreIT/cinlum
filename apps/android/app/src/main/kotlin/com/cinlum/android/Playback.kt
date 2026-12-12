@@ -1,0 +1,292 @@
+package com.cinlum.android
+
+import android.view.View
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
+import androidx.media3.common.MediaItem as PlayerItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.C
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.TrackSelectionOverride
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.background
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
+import uniffi.cinlum_core.*
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+fun Playback(model: LibraryModel, profile: String, item: MediaItem, back: () -> Unit) {
+    var attempt by remember { mutableIntStateOf(0) }
+    key(attempt) {
+        PlayerScreen(model, profile, item, back, retry = { attempt++ })
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun PlayerScreen(
+    model: LibraryModel, profile: String, item: MediaItem,
+    back: () -> Unit, retry: () -> Unit
+) {
+    var showBack by remember { mutableStateOf(true) }
+    val defaults = model.settings?.playbackDefaults
+    val isMusic = item.mediaType == MediaType.TRACK
+    val quality = if (isMusic) TranscodeQuality.ORIGINAL else model.settings?.transcodeQuality ?: TranscodeQuality.ORIGINAL
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        Load({ model.engine.startPlaybackSession(item.serverId, item.id, null, quality) }) { session ->
+            val context = LocalContext.current
+            var failed by remember { mutableStateOf(false) }
+            var zoom by remember { mutableFloatStateOf(defaults?.zoom?.toFloat() ?: 1f) }
+            var fit by remember { mutableStateOf(defaults?.fit ?: VideoFit.FIT) }
+            var speed by remember { mutableDoubleStateOf(if (isMusic) 1.0 else defaults?.speed ?: 1.0) }
+            var tracks by remember { mutableStateOf(Tracks.EMPTY) }
+            var panel by remember { mutableStateOf(false) }
+            val player = remember(session) {
+                val http = DefaultHttpDataSource.Factory()
+                    .setDefaultRequestProperties(session.headers.associate { it.key to it.value })
+                ExoPlayer.Builder(context).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
+                    .setAudioAttributes(AudioAttributes.DEFAULT, true)
+                    .setHandleAudioBecomingNoisy(true)
+                    .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http))).build()
+            }
+            var started by remember(player) { mutableStateOf(false) }
+            fun report(status: String) {
+                // A failed prepare can still expose the initial resume offset.
+                if (!started) return
+                val duration = player.duration.takeIf { it > 0 } ?: item.durationMs
+                if (duration > 0 && player.currentPosition > 0) {
+                    model.progress(profile, item, player.currentPosition, duration, status)
+                }
+            }
+            DisposableEffect(player) {
+                val alternate = session.hlsStreamUrl?.takeIf { it != session.streamUrl }
+                var fallback = alternate?.let { url ->
+                    // Plex can otherwise remux the same unsupported track into HLS.
+                    if (item.serverType == ServerType.PLEX) {
+                        url.replace("&directStream=1&", "&directStream=0&")
+                            .replace("&directStreamAudio=1&", "&directStreamAudio=0&")
+                    } else url
+                }
+                fun start(url: String, position: Long) {
+                    val source = PlayerItem.Builder().setUri(url)
+                    if (url != session.streamUrl || url == session.hlsStreamUrl) source.setMimeType(MimeTypes.APPLICATION_M3U8)
+                    player.setMediaItem(source.build(), position)
+                    player.prepare()
+                    player.playWhenReady = true
+                }
+                fun recover() {
+                    val hls = fallback
+                    if (hls == null) {
+                        failed = true
+                        showBack = true
+                        player.pause()
+                    } else {
+                        fallback = null
+                        start(hls, player.currentPosition)
+                    }
+                }
+                val listener = object : Player.Listener {
+                    override fun onPlaybackParametersChanged(parameters: PlaybackParameters) {
+                        speed = parameters.speed.toDouble()
+                    }
+
+                    override fun onTracksChanged(updated: Tracks) {
+                        tracks = updated
+                        // ExoPlayer can silently play only one half of an unsupported file.
+                        if (updated.isEmpty) return
+                        val unsupported = listOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO).any {
+                            updated.containsType(it) && !updated.isTypeSupported(it)
+                        }
+                        if (unsupported) recover()
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying) started = true
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        recover()
+                    }
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        if (!playWhenReady) report("paused")
+                    }
+                }
+                player.addListener(listener)
+                player.setPlaybackSpeed(speed.toFloat().coerceIn(0.25f, 3f))
+                start(session.streamUrl, session.resumePositionMs)
+                onDispose {
+                    report("stopped")
+                    player.removeListener(listener)
+                    player.release()
+                }
+            }
+            LifecycleEventEffect(Lifecycle.Event.ON_STOP) { player.pause() }
+            LaunchedEffect(player) {
+                while (true) {
+                    delay(10000)
+                    if (player.isPlaying) report("playing")
+                }
+            }
+            if (failed) {
+                Box(Modifier.padding(24.dp)) {
+                    Failure("Playback failed. Check the server and media format.", retry)
+                }
+            } else {
+                AndroidView(factory = {
+                    VideoGestures(it).apply {
+                        onZoom = { value -> zoom = value }
+                        video.apply {
+                            this.player = player
+                            keepScreenOn = true
+                            setShowSubtitleButton(false)
+                            findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
+                            setShowNextButton(false)
+                            setShowPreviousButton(false)
+                            setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
+                                showBack = visibility == View.VISIBLE
+                            })
+                        }
+                    }
+                }, update = { it.render(fit, zoom) }, modifier = Modifier.fillMaxSize())
+                if (showBack || panel) {
+                    Row(Modifier.align(Alignment.TopEnd).fillMaxWidth().padding(start = 66.dp, top = 10.dp, end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(item.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White)
+                        if (!isMusic) {
+                            FilledTonalButton(onClick = {
+                                fit = if (fit == VideoFit.FIT && zoom == 1f) VideoFit.FILL else VideoFit.FIT
+                                zoom = 1f
+                            }, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                                Text(when {
+                                    zoom != 1f -> zoomLabel(zoom)
+                                    fit == VideoFit.FIT -> "Fill"
+                                    else -> "Fit"
+                                })
+                            }
+                        }
+                        FilledTonalButton(onClick = { panel = true },
+                            modifier = Modifier.semantics { contentDescription = "Playback, tracks and chapters" },
+                            contentPadding = PaddingValues(horizontal = 12.dp)) {
+                            Text(speedLabel(speed) + "  ⋯")
+                        }
+                    }
+                }
+                if (panel) {
+                    PlayerOptions(player, tracks, session, isMusic, fit, zoom, speed, { fit = it },
+                        { zoom = it }, { panel = false })
+                }
+            }
+        }
+        if (showBack) {
+            FilledTonalIconButton(back, Modifier.align(Alignment.TopStart).padding(10.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun PlayerOptions(
+    player: ExoPlayer, tracks: Tracks, session: PlaybackSessionInfo, music: Boolean,
+    fit: VideoFit, zoom: Float, speed: Double, onFit: (VideoFit) -> Unit, onZoom: (Float) -> Unit,
+    dismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = dismiss) {
+        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            item { Section("Playback") }
+            if (!music) {
+                item {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        VideoFit.entries.forEach { mode ->
+                            FilterChip(fit == mode, { onFit(mode) }, { Text(mode.label) })
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Zoom  " + zoomLabel(zoom), Modifier.weight(1f))
+                        TextButton(onClick = { onZoom(1f); onFit(VideoFit.FIT) }) { Text("Reset") }
+                    }
+                    Slider(zoom, onZoom, valueRange = 0.5f..3f, steps = 49)
+                }
+            }
+            item {
+                Text("Speed", style = MaterialTheme.typography.titleMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    speeds.forEach { rate ->
+                        FilterChip(speed == rate, { player.setPlaybackSpeed(rate.toFloat()) }, { Text(speedLabel(rate)) })
+                    }
+                }
+            }
+            for (type in listOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_TEXT)) {
+                val groups = tracks.groups.filter { it.type == type }
+                if (groups.isEmpty()) continue
+                item { Section(if (type == C.TRACK_TYPE_AUDIO) "Audio" else "Subtitles") }
+                if (type == C.TRACK_TYPE_TEXT) item {
+                    TrackChoice("Off", groups.none { it.isSelected }) {
+                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                            .clearOverridesOfType(type).setTrackTypeDisabled(type, true).build()
+                    }
+                }
+                var number = 0
+                for (group in groups) for (index in 0 until group.length) {
+                    val format = group.getTrackFormat(index)
+                    val label = listOfNotNull(format.label, format.language, format.sampleMimeType?.substringAfter('/'))
+                        .distinct().joinToString(" · ")
+                    val title = "${++number}. $label"
+                    item {
+                        TrackChoice(title, group.isTrackSelected(index), group.isTrackSupported(index)) {
+                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                .setTrackTypeDisabled(type, false)
+                                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index)).build()
+                        }
+                    }
+                }
+            }
+            if (session.chapters.isNotEmpty()) {
+                item { Section("Chapters") }
+                items(session.chapters) { chapter ->
+                    TextButton(onClick = { player.seekTo(chapter.startMs); dismiss() }) {
+                        Text(chapter.title, Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackChoice(title: String, selected: Boolean, enabled: Boolean = true, choose: () -> Unit) {
+    Surface(choose, enabled = enabled, shape = cardShape) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected, onClick = null, enabled = enabled)
+            Spacer(Modifier.width(10.dp))
+            Text(title)
+        }
+    }
+}

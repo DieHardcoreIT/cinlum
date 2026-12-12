@@ -1,0 +1,91 @@
+import Foundation
+
+/// A version ID is only meaningful within the server and item that supplied it.
+struct PlaybackVersion: Identifiable {
+    struct ID: Hashable {
+        let server: String
+        let item: String
+        let version: String
+    }
+
+    let detail: MediaDetail
+    let version: MediaVersion
+
+    var id: ID {
+        ID(server: detail.item.serverId, item: detail.item.id, version: version.id)
+    }
+
+    private var resolutionRank: Int {
+        switch version.videoResolution?.lowercased() {
+        case "8k": return 4320
+        case "4k", "uhd": return 2160
+        case let value?: return Int(value.trimmingCharacters(in: CharacterSet(charactersIn: "pi"))) ?? 0
+        case nil: return 0
+        }
+    }
+
+    var resolution: String? {
+        switch resolutionRank {
+        case 4320: return "8K"
+        case 2160: return "4K"
+        case 0: return version.videoResolution
+        default: return "\(resolutionRank)p"
+        }
+    }
+
+    var badges: MediaBadges {
+        var badges = detail.item.badges
+        // Plex's item badges describe the first file only.
+        if detail.versions.first?.id != version.id {
+            badges.isHdr = false
+            badges.isDolbyVision = false
+            badges.isAtmos = false
+            badges.audioChannels = nil
+            badges.audioCodec = nil
+            badges.resolution = nil
+        }
+        badges.resolution = resolution ?? badges.resolution
+        badges.audioCodec = version.audioCodec ?? badges.audioCodec
+        if let channels = version.audioChannels {
+            badges.audioChannels = channels == 8 ? "7.1" : channels == 6 ? "5.1" : "\(channels).0"
+        }
+        return badges
+    }
+
+    static func choices(for details: [MediaDetail]) -> [PlaybackVersion] {
+        details.flatMap { detail in
+            detail.versions.map { PlaybackVersion(detail: detail, version: $0) }
+        }.sorted { $0.resolutionRank > $1.resolutionRank }
+    }
+
+    /// Search and Home fold other libraries into alternateCopies. Opening a
+    /// library item directly skips that merge, so look up matching titles there.
+    static func otherCopies(of item: MediaItem, preview: MediaItem?, engine: CinlumEngine) async -> [MediaDetail] {
+        guard item.mediaType == .movie else { return [] }
+        var refs = item.alternateCopies + (preview?.alternateCopies ?? [])
+        if refs.isEmpty {
+            let matches = (try? await engine.findMediaCopies(item: item)) ?? []
+            for match in matches {
+                refs.append(ServerCopyRef(libraryTitle: match.libraryTitle, serverId: match.serverId,
+                    serverName: match.serverName, itemId: match.id, resolution: match.badges.resolution))
+                refs += match.alternateCopies
+            }
+        }
+        var seen = Set([item.scopedID])
+        return await withTaskGroup(of: (Int, MediaDetail?).self) { group in
+            for (index, ref) in refs.enumerated() where seen.insert(ref.scopedID).inserted {
+                guard !Task.isCancelled else { break }
+                group.addTask {
+                    var detail = try? await engine.getMediaDetail(serverId: ref.serverId, itemId: ref.itemId)
+                    if detail?.item.libraryTitle == nil { detail?.item.libraryTitle = ref.libraryTitle }
+                    return (index, detail)
+                }
+            }
+            var results = [(Int, MediaDetail)]()
+            for await (index, detail) in group {
+                if let detail { results.append((index, detail)) }
+            }
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+}

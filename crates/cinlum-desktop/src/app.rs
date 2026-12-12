@@ -1,0 +1,5169 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cinlum_core::{
+    AdminUserAccessUpdate, AppSettings, CinlumEngine, DeepLinkAction, Hub, LibraryKind,
+    LibraryQuery, LibrarySection, MediaItem, MediaStream, MediaType, SeerrRequestPayload,
+    ServerConnection, ServerType, SkipMode, UserProfile, WatchTogetherRoomState,
+};
+use gpui::{
+    AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, RenderImage, SharedString,
+    Window, div, prelude::*, px, rgba,
+};
+
+use crate::mpv::MpvPlayer;
+use crate::state::{
+    ActiveAudioState, ActiveModal, ActiveVideoState, AdminTab, Destination, DetailViewState,
+    LibraryViewState, MAIN_SIDEBAR_SHORTCUTS, MORE_SIDEBAR_SHORTCUTS, PLAYLISTS_SIDEBAR_SHORTCUT,
+    PlexAuthFlow, SecondaryData, ServerConnectKind, ServerStatus, SettingsTab,
+    is_sidebar_item_visible, ordered_home_hubs, ordered_libraries, resolve_active_skip,
+    visible_sidebar_libraries,
+};
+use crate::theme::{Palette, palette_for_window};
+use crate::views;
+use velorra::{
+    ImageCache, ScrollbarState, TextInput, error_toast_banner, observe_system_theme, set_palette,
+    toast_banner,
+};
+
+pub struct CinlumApp {
+    pub engine: Arc<CinlumEngine>,
+    pub images: Arc<ImageCache>,
+    pub tokio: tokio::runtime::Handle,
+    pub focus_handle: FocusHandle,
+    pub main_window: gpui::AnyWindowHandle,
+
+    pub selection: Destination,
+    pub hovered_media_card: Option<String>,
+    pub nav_history: crate::state::NavigationHistory,
+    pub admin_tab: AdminTab,
+    pub settings_tab: SettingsTab,
+    pub settings_scroll: gpui::ScrollHandle,
+    pub search_generation: u64,
+    search_task: Option<gpui::Task<()>>,
+    pub library_generation: u64,
+    library_load_abort: Option<tokio::task::AbortHandle>,
+    library_cache: crate::library_cache::LibraryCache,
+    library_snapshot: Option<crate::library_cache::Snapshot>,
+    library_artwork: crate::library_artwork::ArtworkPrefetcher,
+    library_artwork_target: Option<(usize, usize, usize, bool)>,
+    pub(crate) library_cache_scope: Option<cinlum_core::services::library_cache::LibraryCacheScope>,
+    pub pending_library_snapshot: Option<crate::library_cache::Snapshot>,
+    library_last_refresh: Instant,
+    pub library_grid: velorra::VirtualGridState,
+    library_visible_item: usize,
+    pub library_scroll_forward: bool,
+    library_previous_scroll_y: f32,
+    pub library_scroll: gpui::ScrollHandle,
+    pub library_scrollbar: ScrollbarState,
+    pub home_scroll: gpui::ScrollHandle,
+    pub row_scrolls: std::cell::RefCell<HashMap<String, gpui::ScrollHandle>>,
+    pub person_views: HashMap<String, crate::state::PersonViewState>,
+    pub catalog_views: HashMap<String, crate::state::CatalogViewState>,
+    pub detail_copy_groups: HashMap<(String, String), Vec<cinlum_core::ServerCopyRef>>,
+
+    pub settings: AppSettings,
+    pub profiles: Vec<UserProfile>,
+    pub active_profile: Option<UserProfile>,
+    pub servers: Vec<ServerConnection>,
+    pub server_statuses: Vec<ServerStatus>,
+    pub libraries: Vec<LibrarySection>,
+    pub all_hubs: Vec<Hub>,
+    pub is_refreshing_home: bool,
+    server_home_snapshots: HashMap<String, cinlum_core::ServerHomeSnapshot>,
+
+    pub library_view: LibraryViewState,
+    pub detail_view: DetailViewState,
+    detail_cache: HashMap<(String, String), cinlum_core::MediaDetail>,
+    pub settings_menu: Option<&'static str>,
+    pub secondary: SecondaryData,
+
+    pub active_video: Option<ActiveVideoState>,
+    pub playback_generation: u64,
+    pub playback_restore: Option<crate::player_actions::PlaybackRestore>,
+    pub pip_opening: bool,
+    pub pip_window: Option<gpui::WindowHandle<crate::views::player::FloatingPlayer>>,
+    pub pip_closed_subscription: Option<gpui::Subscription>,
+    pub mini_player: Option<views::mini_player::MiniPlayerState>,
+    pub mini_player_focus: FocusHandle,
+    pub subtitle_query_input: Entity<TextInput>,
+    pub subtitle_language_input: Entity<TextInput>,
+    pub active_audio: Option<ActiveAudioState>,
+    audio_generation: u64,
+
+    pub modal: Option<ActiveModal>,
+    pub connect_kind: ServerConnectKind,
+    pub plex_auth: PlexAuthFlow,
+    pub plex_accounts: Vec<cinlum_core::LinkedPlexAccount>,
+    plex_task: Option<gpui::Task<()>>,
+    pub wt_allow_everyone: bool,
+    pub toast: Option<String>,
+    pub error_banner: Option<String>,
+
+    // Reusable GPUI text inputs
+    pub search_input: Entity<TextInput>,
+    pub search_scroll: gpui::ScrollHandle,
+    pub search_scrollbar: ScrollbarState,
+    pub server_url_input: Entity<TextInput>,
+    pub server_user_input: Entity<TextInput>,
+    pub server_pass_input: Entity<TextInput>,
+    pub profile_name_input: Entity<TextInput>,
+    pub profile_pin_input: Entity<TextInput>,
+    pub profile_target: Option<UserProfile>,
+    pub profile_error: Option<String>,
+    pub profile_loading: bool,
+    pub admin_pin_input: Entity<TextInput>,
+    pub admin_current_pin_input: Entity<TextInput>,
+    pub wt_display_name_input: Entity<TextInput>,
+    pub wt_room_code_input: Entity<TextInput>,
+    pub admin_new_user_input: Entity<TextInput>,
+    pub admin_terminate_reason_input: Entity<TextInput>,
+    pub admin_filter_movies_input: Entity<TextInput>,
+    pub admin_filter_tv_input: Entity<TextInput>,
+    pub admin_filter_music_input: Entity<TextInput>,
+    pub settings_seerr_url_input: Entity<TextInput>,
+    pub settings_seerr_key_input: Entity<TextInput>,
+    pub settings_relay_input: Entity<TextInput>,
+
+    last_admin_poll: Instant,
+    last_wt_poll: Instant,
+    last_stats_poll: Instant,
+    _quit_sub: gpui::Subscription,
+    _appearance_sub: gpui::Subscription,
+}
+
+impl CinlumApp {
+    pub fn new(
+        engine: Arc<CinlumEngine>,
+        images: Arc<ImageCache>,
+        tokio: tokio::runtime::Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        velorra::stabilize_window_resize(window);
+        let settings = engine.get_settings().unwrap_or_default();
+        set_palette(cx, palette_for_window(&settings, window));
+        let theme_owner = cx.entity().downgrade();
+        let appearance_sub = observe_system_theme(window, move |window, cx| {
+            let _ = theme_owner.update(cx, |app, cx| {
+                set_palette(cx, palette_for_window(&app.settings, window));
+                cx.notify();
+            });
+        });
+        let profiles = engine.list_profiles().unwrap_or_default();
+        let active_profile = engine.active_profile().ok();
+        let servers = engine.list_servers().unwrap_or_default();
+
+        let library_grid = velorra::VirtualGridState::default();
+        let search_owner = cx.entity().downgrade();
+        let submit_owner = search_owner.clone();
+        let search_input = cx.new(move |cx| {
+            TextInput::new("Search movies, shows, episodes, people…", cx)
+                .with_icon("icons/search.svg")
+                .clearable(true)
+                .on_change(move |query, _, cx| {
+                    let owner = search_owner.clone();
+                    let query = query.to_string();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |app, cx| app.schedule_search(query, true, cx));
+                    });
+                })
+                .on_submit(move |query, _, cx| {
+                    let owner = submit_owner.clone();
+                    let query = query.to_string();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |app, cx| app.schedule_search(query, false, cx));
+                    });
+                })
+        });
+        let server_url_input = cx.new(|cx| {
+            TextInput::new("Server URL (e.g. http://192.168.1.10:8096)", cx)
+                .with_icon("icons/server.svg")
+        });
+        let server_user_input =
+            cx.new(|cx| TextInput::new("Username", cx).with_icon("icons/user.svg"));
+        let server_pass_input = cx.new(|cx| TextInput::new("Password", cx).password());
+        let create_owner = cx.entity().downgrade();
+        let profile_name_input = cx.new(move |cx| {
+            TextInput::new("New profile name", cx).on_submit(move |_, _, cx| {
+                let owner = create_owner.clone();
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |app, cx| app.create_local_profile(cx));
+                });
+            })
+        });
+        let profile_owner = cx.entity().downgrade();
+        let profile_pin_input = cx.new(move |cx| {
+            TextInput::new("PIN", cx)
+                .password()
+                .on_submit(move |_, _, cx| {
+                    let owner = profile_owner.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |app, cx| app.submit_profile_pin(cx));
+                    });
+                })
+        });
+        let admin_pin_input =
+            cx.new(|cx| TextInput::new("New Plex PIN (4 digits, optional)", cx).password());
+        let admin_current_pin_input =
+            cx.new(|cx| TextInput::new("Current Plex PIN", cx).password());
+        let default_wt_name = active_profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Viewer".into());
+        let wt_display_name_input = cx.new(|cx| {
+            TextInput::new("Display Name", cx)
+                .with_icon("icons/user.svg")
+                .with_value(default_wt_name)
+        });
+        let wt_room_code_input = cx
+            .new(|cx| TextInput::new("Room Code (e.g. K7M-Q2X)", cx).with_icon("icons/users.svg"));
+        let admin_new_user_input = cx.new(|cx| {
+            TextInput::new("Profile Name (e.g. Kids, Guest)", cx).with_icon("icons/user-plus.svg")
+        });
+        let admin_terminate_reason_input = cx.new(|cx| {
+            TextInput::new("Reason shown to viewer", cx)
+                .with_value("Stream stopped by server admin")
+        });
+        let admin_filter_movies_input = cx.new(|cx| {
+            TextInput::new("Movie Filter (e.g. contentRating=G,PG,PG-13)", cx)
+                .with_icon("icons/film.svg")
+        });
+        let admin_filter_tv_input = cx.new(|cx| {
+            TextInput::new("TV Filter (e.g. contentRating=TV-G,TV-PG)", cx)
+                .with_icon("icons/tv.svg")
+        });
+        let admin_filter_music_input =
+            cx.new(|cx| TextInput::new("Music Filter (optional)", cx).with_icon("icons/music.svg"));
+        let settings_seerr_url_input = cx.new(|cx| {
+            TextInput::new("Seerr URL (https://seerr.example.com)", cx)
+                .with_icon("icons/plug.svg")
+                .with_value(settings.seerr_url.clone().unwrap_or_default())
+        });
+        let settings_seerr_key_input = cx.new(|cx| {
+            TextInput::new("Seerr API Key", cx)
+                .password()
+                .with_value(settings.seerr_api_key.clone().unwrap_or_default())
+        });
+        let settings_relay_input = cx.new(|cx| {
+            TextInput::new("Custom Watch Together Relay (optional)", cx)
+                .with_icon("icons/users.svg")
+                .with_value(settings.watch_together_relay_url.clone())
+        });
+
+        let quit_sub = cx.on_app_quit(|app, _| {
+            app.search_task = None;
+            app.playback_generation = app.playback_generation.wrapping_add(1);
+            app.audio_generation = app.audio_generation.wrapping_add(1);
+            let engine = Arc::clone(&app.engine);
+            let profile_id = app
+                .active_profile
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            let tk = app.tokio.clone();
+            let stop_video = app.active_video.take().and_then(|v| {
+                let dur = v.duration_ms;
+                let pos = v.current_time_ms;
+                if let Some(player) = &v.player {
+                    player.stop_immediately();
+                }
+                drop(v.player);
+                if dur > 0 {
+                    Some((v.item.server_id, v.item.id, pos, dur))
+                } else {
+                    None
+                }
+            });
+            let stop_audio = app.active_audio.take().and_then(|a| {
+                let dur = a.duration_ms;
+                let pos = a.current_time_ms;
+                let track = a
+                    .current_track()
+                    .map(|t| (t.server_id.clone(), t.id.clone()));
+                if let Some(player) = &a.player {
+                    player.stop_immediately();
+                }
+                drop(a.player);
+                track
+                    .filter(|_| dur > 0)
+                    .map(|(sid, iid)| (sid, iid, pos, dur))
+            });
+            async move {
+                let _ = tk
+                    .spawn(async move {
+                        if let Some((sid, iid, pos, dur)) = stop_video {
+                            let _ = engine
+                                .report_progress_for_profile(
+                                    profile_id.clone(),
+                                    sid,
+                                    iid,
+                                    pos,
+                                    dur,
+                                    "stopped".into(),
+                                )
+                                .await;
+                        }
+                        if let Some((sid, iid, pos, dur)) = stop_audio {
+                            let _ = engine
+                                .report_progress_for_profile(
+                                    profile_id.clone(),
+                                    sid,
+                                    iid,
+                                    pos,
+                                    dur,
+                                    "stopped".into(),
+                                )
+                                .await;
+                        }
+                    })
+                    .await;
+            }
+        });
+
+        let mut app = Self {
+            engine,
+            images,
+            tokio,
+            focus_handle: cx.focus_handle(),
+            main_window: window.window_handle(),
+            selection: Destination::Home,
+            hovered_media_card: None,
+            nav_history: Default::default(),
+            admin_tab: AdminTab::NowPlaying,
+            settings_tab: SettingsTab::General,
+            settings_scroll: gpui::ScrollHandle::new(),
+            search_generation: 0,
+            search_task: None,
+            library_generation: 0,
+            library_load_abort: None,
+            library_cache: Default::default(),
+            library_cache_scope: None,
+            library_snapshot: None,
+            library_artwork: Default::default(),
+            library_artwork_target: None,
+            pending_library_snapshot: None,
+            library_last_refresh: Instant::now(),
+            library_scroll: library_grid.scroll_handle(),
+            library_grid,
+            library_visible_item: 0,
+            library_scroll_forward: true,
+            library_previous_scroll_y: 0.0,
+            library_scrollbar: Default::default(),
+            home_scroll: Default::default(),
+            row_scrolls: Default::default(),
+            person_views: HashMap::new(),
+            catalog_views: HashMap::new(),
+            detail_copy_groups: HashMap::new(),
+            settings,
+            profiles,
+            active_profile,
+            servers,
+            server_statuses: Vec::new(),
+            libraries: Vec::new(),
+            all_hubs: Vec::new(),
+            is_refreshing_home: false,
+            server_home_snapshots: HashMap::new(),
+            library_view: LibraryViewState::default(),
+            detail_view: DetailViewState::default(),
+            detail_cache: HashMap::new(),
+            settings_menu: None,
+            secondary: SecondaryData::default(),
+            active_video: None,
+            playback_generation: 0,
+            playback_restore: None,
+            pip_window: None,
+            pip_opening: false,
+            mini_player: None,
+            mini_player_focus: cx.focus_handle(),
+            pip_closed_subscription: None,
+            subtitle_query_input: cx.new(|cx| {
+                TextInput::new("Search subtitle title...", cx)
+                    .with_icon("icons/search.svg")
+                    .clearable(true)
+            }),
+            subtitle_language_input: cx.new(|cx| {
+                TextInput::new("Language code", cx)
+                    .with_icon("icons/subtitles.svg")
+                    .with_value("en")
+            }),
+            active_audio: None,
+            audio_generation: 0,
+            modal: None,
+            connect_kind: ServerConnectKind::Plex,
+            plex_auth: PlexAuthFlow::default(),
+            plex_accounts: Vec::new(),
+            plex_task: None,
+            wt_allow_everyone: false,
+            toast: None,
+            error_banner: None,
+            search_input,
+            search_scroll: gpui::ScrollHandle::new(),
+            search_scrollbar: Default::default(),
+            server_url_input,
+            server_user_input,
+            server_pass_input,
+            profile_name_input,
+            profile_pin_input,
+            profile_target: None,
+            profile_error: None,
+            profile_loading: false,
+            admin_pin_input,
+            admin_current_pin_input,
+            wt_display_name_input,
+            wt_room_code_input,
+            admin_new_user_input,
+            admin_terminate_reason_input,
+            admin_filter_movies_input,
+            admin_filter_tv_input,
+            admin_filter_music_input,
+            settings_seerr_url_input,
+            settings_seerr_key_input,
+            settings_relay_input,
+            last_admin_poll: Instant::now(),
+            last_wt_poll: Instant::now(),
+            last_stats_poll: Instant::now(),
+            _quit_sub: quit_sub,
+            _appearance_sub: appearance_sub,
+        };
+
+        // Load cached home immediately so startup feels instantaneous
+        app.refresh_all(cx);
+        app.hydrate_cached_home();
+        app.refresh_profile_avatars(cx);
+        app.secondary.downloads = app.engine.list_downloads().unwrap_or_default();
+        app.secondary.wt_recent = app.engine.wt_list_recent_rooms().unwrap_or_default();
+        app.start_frame_and_event_loop(window, cx);
+        app
+    }
+
+    /// Background GPUI tick loop: pumps live video frames (~60fps while playing), updates playback stats,
+    /// drains deep links, syncs Watch Together events, and auto-refreshes Plex Server Admin Now Playing.
+    fn start_frame_and_event_loop(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                let pumps_video = weak
+                    .read_with(cx, |app, _| {
+                        app.active_video.is_some() && app.pip_window.is_none()
+                    })
+                    .unwrap_or(false);
+                let delay = if pumps_video {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(160)
+                };
+                cx.background_executor().timer(delay).await;
+
+                let keep_going = weak
+                    .update_in(cx, |app, window, cx| {
+                        app.on_tick(window, cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Drain any pending cinlum:// deep links
+        for url in crate::drain_deep_links() {
+            self.handle_deep_link(&url, window, cx);
+        }
+
+        self.images.release_evicted(cx);
+        self.tick_player_controls(window, cx);
+        if matches!(self.selection, Destination::Library { .. }) {
+            let y = f32::from(self.library_scroll.offset().y);
+            if (y - self.library_previous_scroll_y).abs() > 0.1 {
+                self.library_scroll_forward = y < self.library_previous_scroll_y;
+                self.library_previous_scroll_y = y;
+            }
+            let index = views::library::active_library_item_index(self);
+            if index != self.library_visible_item {
+                self.library_visible_item = index;
+                cx.notify();
+            }
+        }
+
+        self.prefetch_library_artwork();
+
+        // PiP owns rendering while it is open. Only the visible window uploads video frames.
+        if self.pip_window.is_none() && self.pump_video_frame(window) {
+            cx.notify();
+        }
+
+        // 3. Poll playback stats + skip markers + progress timeline every 250ms
+        if self.last_stats_poll.elapsed() >= Duration::from_millis(250) {
+            self.last_stats_poll = Instant::now();
+            self.poll_video_and_audio_stats(window, cx);
+        }
+
+        // 4. Poll Watch Together events every 350ms when connected
+        if self.last_wt_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_wt_poll = Instant::now();
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|r| r.is_connected)
+                || self.selection == Destination::WatchTogether
+            {
+                self.poll_watch_together(window, cx);
+            }
+        }
+
+        if matches!(self.selection, Destination::Library { .. })
+            && self.active_video.is_none()
+            && self.library_load_abort.is_none()
+            && self.pending_library_snapshot.is_none()
+            && self.library_last_refresh.elapsed() >= Duration::from_secs(60)
+            && self
+                .library_cache_scope
+                .as_ref()
+                .and_then(|scope| self.library_cache.saved_at(scope))
+                .is_some_and(|saved| {
+                    !cinlum_core::services::library_cache::is_fresh(
+                        saved,
+                        cinlum_core::services::library_cache::now_seconds(),
+                    )
+                })
+        {
+            self.refresh_library(cx);
+        }
+
+        // 5. Auto-refresh Admin Now Playing every 6s while visible
+        if matches!(self.selection, Destination::ServerControls { .. })
+            && self.admin_tab == AdminTab::NowPlaying
+            && self.modal.is_none()
+            && self.last_admin_poll.elapsed() >= Duration::from_secs(6)
+        {
+            self.last_admin_poll = Instant::now();
+            self.load_admin_dashboard(true, cx);
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_window_controls(window);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_window_controls(&self, window: &Window) {
+        crate::lifecycle::set_window_controls_visible(
+            window,
+            self.modal.is_some()
+                || self.mini_player.is_some()
+                || self.pip_window.is_some()
+                || self
+                    .active_video
+                    .as_ref()
+                    .is_none_or(|video| video.show_controls),
+        );
+    }
+
+    pub fn pump_video_frame(&mut self, window: &mut Window) -> bool {
+        let render_size = self
+            .mini_player
+            .as_ref()
+            .map(|mini| {
+                let viewport = window.viewport_size();
+                let bounds = mini
+                    .bounds
+                    .constrained(viewport.width.into(), viewport.height.into());
+                gpui::size(px(bounds.width), px(bounds.height()))
+            })
+            .unwrap_or_else(|| window.viewport_size());
+        let Some(v) = &mut self.active_video else {
+            return false;
+        };
+        let Some(player) = &v.player else {
+            return false;
+        };
+        let vp = render_size;
+        let scale = if player.supports_shaders() {
+            window.scale_factor()
+        } else {
+            1.0
+        };
+        player.set_render_size(
+            (f32::from(vp.width) * scale).max(320.0) as u32,
+            (f32::from(vp.height) * scale).max(180.0) as u32,
+        );
+        if let Some(new_frame) = player.render_next_frame() {
+            if let Some(old_frame) = v.current_frame.replace(new_frame) {
+                let _ = window.drop_image(old_frame);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn poll_video_and_audio_stats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Video stats
+        let mut report_payload: Option<(String, String, i64, i64, String)> = None;
+        let mut play_next: Option<MediaItem> = None;
+
+        let can_control = self.can_control_video();
+        if let Some(v) = &mut self.active_video
+            && !v.transitioning
+            && let Some(player) = &v.player
+        {
+            let st = player.poll_stats();
+            if let Some(error) = &st.error {
+                v.error = Some(format!("Playback failed: {error}"));
+            }
+            let changed = v.current_time_ms != st.current_time_ms
+                || v.duration_ms != st.duration_ms
+                || v.is_playing != st.is_playing
+                || v.is_buffering != st.is_buffering;
+            v.current_time_ms = st.current_time_ms;
+            if st.duration_ms > 0 {
+                v.duration_ms = st.duration_ms;
+            }
+            v.is_playing = st.is_playing;
+            v.is_buffering = st.is_buffering;
+            v.buffered_until_ms = v
+                .current_time_ms
+                .saturating_add(st.cache_duration_ms)
+                .min(v.duration_ms);
+
+            // Report immediately when duration becomes known, then every 10s
+            if v.duration_ms > 0
+                && (v.last_reported_ms < 0
+                    || (v.current_time_ms - v.last_reported_ms).abs() >= 10_000)
+            {
+                v.last_reported_ms = v.current_time_ms;
+                report_payload = Some((
+                    v.item.server_id.clone(),
+                    v.item.id.clone(),
+                    v.current_time_ms,
+                    v.duration_ms,
+                    if v.is_playing { "playing" } else { "paused" }.into(),
+                ));
+            }
+
+            // Skip Intro / Recap / Opening / Credits marker & chapter resolver
+            let resolved = resolve_active_skip(
+                v.current_time_ms,
+                &v.session.markers,
+                &v.session.chapters,
+                v.duration_ms,
+                v.item.media_type == MediaType::Episode,
+                &self.settings,
+                &v.dismissed_skips,
+            );
+            match resolved.filter(|_| can_control && v.current_frame.is_some()) {
+                Some((key, mut prompt)) => {
+                    if v.active_skip_key.as_deref() != Some(&key) {
+                        v.auto_skip_started_epoch_ms = None;
+                        v.active_skip_key = Some(key.clone());
+                    }
+                    if v.cancelled_auto_skip.contains(&key) {
+                        prompt.mode = SkipMode::ShowButton;
+                    }
+                    if prompt.mode == SkipMode::AutoSkip && v.is_playing && !v.is_buffering {
+                        let delay_s = self.settings.auto_skip_delay_seconds.unwrap_or(5);
+                        let now_ms = jiff::Timestamp::now().as_millisecond();
+                        let start_ms = *v.auto_skip_started_epoch_ms.get_or_insert(now_ms);
+                        let elapsed_s = ((now_ms - start_ms).max(0) / 1000) as u16;
+                        if elapsed_s >= delay_s {
+                            v.dismissed_skips.insert(key);
+                            v.auto_skip_started_epoch_ms = None;
+                            let target = prompt.target_ms;
+                            player.command(&[
+                                "seek",
+                                &format!("{:.3}", target as f64 / 1000.0),
+                                "absolute",
+                            ]);
+                            v.current_time_ms = target;
+                            if self
+                                .secondary
+                                .wt_state
+                                .as_ref()
+                                .is_some_and(|r| r.is_connected && r.can_control)
+                            {
+                                self.engine.wt_seek(target);
+                            }
+                            report_payload = Some((
+                                v.item.server_id.clone(),
+                                v.item.id.clone(),
+                                target,
+                                v.duration_ms,
+                                "playing".into(),
+                            ));
+                            v.osd_toast = Some(format!("Auto-skipped {}", prompt.label));
+                            v.toast_expires_at = Some(Instant::now() + Duration::from_millis(1600));
+                            v.active_skip = None;
+                        } else {
+                            prompt.auto_skip_countdown = Some(delay_s - elapsed_s);
+                            v.active_skip = Some(prompt);
+                        }
+                    } else {
+                        v.auto_skip_started_epoch_ms = None;
+                        v.active_skip = Some(prompt);
+                    }
+                }
+                None => {
+                    v.active_skip_key = None;
+                    v.active_skip = None;
+                    v.auto_skip_started_epoch_ms = None;
+                }
+            }
+
+            // End of playback
+            if st.eof_reached && st.error.is_none() && !v.ended_notified && v.duration_ms > 0 {
+                v.ended_notified = true;
+                report_payload = Some((
+                    v.item.server_id.clone(),
+                    v.item.id.clone(),
+                    v.duration_ms,
+                    v.duration_ms,
+                    "stopped".into(),
+                ));
+                if self.settings.auto_play_next && !v.sleep_at_end && !v.next_up_cancelled {
+                    play_next = v.session.next_item.clone();
+                }
+            }
+
+            if st.audio_passthrough_fallback {
+                Self::set_video_toast(
+                    v,
+                    "Audio output does not support passthrough. Using decoded audio.",
+                );
+            }
+            let mut hud_changed = st.audio_passthrough_fallback;
+            // Auto-hide HUD after 3.2s of inactivity while actively playing with no menus open
+            if v.show_controls
+                && v.is_playing
+                && !v.show_audio_menu
+                && !v.show_sub_menu
+                && !v.show_chapters_menu
+                && v.panel.is_none()
+                && !v.seek_dragging
+                && !v.volume_dragging
+                && v.error.is_none()
+                && v.last_interaction.elapsed() >= Duration::from_millis(3200)
+            {
+                v.show_controls = false;
+                hud_changed = true;
+            }
+            // Auto-clear OSD toast after expiry
+            if let Some(exp) = v.toast_expires_at
+                && Instant::now() >= exp
+            {
+                v.osd_toast = None;
+                v.toast_expires_at = None;
+                hud_changed = true;
+            }
+
+            if changed || hud_changed || v.active_skip.is_some() {
+                cx.notify();
+            }
+        }
+
+        if let Some((sid, iid, pos, dur, state)) = report_payload {
+            let engine = Arc::clone(&self.engine);
+            let profile_id = self
+                .active_profile
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            self.tokio.spawn(async move {
+                let _ = engine
+                    .report_progress_for_profile(profile_id, sid, iid, pos, dur, state)
+                    .await;
+            });
+        }
+        if let Some(next_item) = play_next {
+            self.play_item(next_item, None, window, cx);
+        }
+
+        // Audio / Audiobook stats
+        let mut audio_report: Option<(String, String, i64, i64, String)> = None;
+        let mut advance_audio = false;
+        if let Some(a) = &mut self.active_audio
+            && let Some(player) = &a.player
+        {
+            let st = player.poll_stats();
+            let changed = a.current_time_ms != st.current_time_ms
+                || (st.duration_ms > 0 && a.duration_ms != st.duration_ms)
+                || a.is_playing != st.is_playing;
+            a.current_time_ms = st.current_time_ms;
+            if st.duration_ms > 0 {
+                a.duration_ms = st.duration_ms;
+            }
+            a.is_playing = st.is_playing;
+            if let Some((sid, iid)) = a
+                .current_track()
+                .map(|t| (t.server_id.clone(), t.id.clone()))
+                && a.duration_ms > 0
+                && (a.last_reported_ms < 0
+                    || (a.current_time_ms - a.last_reported_ms).abs() >= 15_000)
+            {
+                a.last_reported_ms = a.current_time_ms;
+                audio_report = Some((
+                    sid,
+                    iid,
+                    a.current_time_ms,
+                    a.duration_ms,
+                    if a.is_playing { "playing" } else { "paused" }.into(),
+                ));
+            }
+            if st.eof_reached && a.duration_ms > 0 {
+                advance_audio = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+        if let Some((sid, iid, pos, dur, state)) = audio_report {
+            let engine = Arc::clone(&self.engine);
+            let profile_id = self
+                .active_profile
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            self.tokio.spawn(async move {
+                let _ = engine
+                    .report_progress_for_profile(profile_id, sid, iid, pos, dur, state)
+                    .await;
+            });
+        }
+        if advance_audio {
+            self.audio_next(cx);
+        }
+    }
+
+    pub fn image_for_url(&self, url: &str, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        self.image_for_url_sized(url, 1280, cx)
+    }
+
+    pub fn image_for_url_sized(
+        &self,
+        url: &str,
+        max_dimension: u32,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        match self.images.get_or_claim_sized(url, max_dimension) {
+            Ok(cached) => cached,
+            Err(url_to_fetch) => {
+                let cache = Arc::clone(&self.images);
+                let tk = self.tokio.clone();
+                cx.spawn(async move |weak, cx| {
+                    let _ = tk
+                        .spawn(async move { cache.fetch_and_store_sized(url_to_fetch).await })
+                        .await;
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+                None
+            }
+        }
+    }
+
+    // ---- Home & Server Refresh ----
+
+    fn hydrate_cached_home(&mut self) {
+        if let Ok(snaps) = self.engine.get_cached_home() {
+            for snap in snaps {
+                self.server_home_snapshots
+                    .insert(snap.server.id.clone(), snap);
+            }
+            self.rebuild_aggregated_home();
+        }
+    }
+
+    fn rebuild_aggregated_home(&mut self) {
+        let mut libs = Vec::new();
+        let mut hubs = Vec::new();
+        let mut statuses = Vec::new();
+
+        for srv in &self.servers {
+            if let Some(snap) = self.server_home_snapshots.get(&srv.id) {
+                let source = self.source_name(srv);
+                for mut lib in snap.libraries.clone() {
+                    lib.server_name = source.clone();
+                    libs.push(lib);
+                }
+                for mut hub in snap.hubs.clone() {
+                    if let Some(library) = snap
+                        .libraries
+                        .iter()
+                        .find(|l| hub.id == format!("recent_library:{}:{}", srv.id, l.id))
+                    {
+                        hub.title = format!("Recently Added · {source} — {}", library.title);
+                    }
+                    hubs.push(hub);
+                }
+                statuses.push(ServerStatus {
+                    server_id: srv.id.clone(),
+                    server_name: srv.name.clone(),
+                    error: snap.error.clone(),
+                });
+            }
+        }
+        self.libraries = libs;
+        self.all_hubs = self.engine.merge_home_hubs(hubs);
+        self.server_statuses = statuses;
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.plex_accounts = self.engine.linked_plex_accounts().unwrap_or_default();
+        self.servers = self.engine.list_servers().unwrap_or_default();
+        self.profiles = self.engine.list_profiles().unwrap_or_default();
+        self.active_profile = self.engine.active_profile().ok();
+        self.settings = self.engine.get_settings().unwrap_or_default();
+
+        if self.servers.is_empty() {
+            self.libraries.clear();
+            self.all_hubs.clear();
+            self.server_statuses.clear();
+            self.is_refreshing_home = false;
+            cx.notify();
+            return;
+        }
+
+        self.is_refreshing_home = true;
+        cx.notify();
+
+        let profile_id = self.active_profile.as_ref().map(|p| p.id.clone());
+        let servers = self.servers.clone();
+        let engine = Arc::clone(&self.engine);
+        let tokio = self.tokio.clone();
+
+        for srv in servers {
+            let profile_id = profile_id.clone();
+            let sid = srv.id.clone();
+            let eng = Arc::clone(&engine);
+            let tk = tokio.clone();
+            cx.spawn(async move |weak, cx| {
+                let res = tk
+                    .spawn(async move { eng.get_server_home(sid).await })
+                    .await;
+                let _ = weak.update(cx, |app, cx| {
+                    if app.active_profile.as_ref().map(|p| p.id.clone()) != profile_id {
+                        return;
+                    }
+                    if !app
+                        .servers
+                        .iter()
+                        .any(|s| s.id == srv.id && s.access_token == srv.access_token)
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(snap)) => {
+                            app.server_home_snapshots
+                                .insert(snap.server.id.clone(), snap);
+                        }
+                        Ok(Err(e)) => {
+                            let entry = app
+                                .server_home_snapshots
+                                .entry(srv.id.clone())
+                                .or_insert_with(|| cinlum_core::ServerHomeSnapshot {
+                                    server: srv.clone(),
+                                    libraries: vec![],
+                                    hubs: vec![],
+                                    error: None,
+                                });
+                            entry.error = Some(e.to_string());
+                        }
+                        Err(e) => {
+                            app.error_banner = Some(e.to_string());
+                        }
+                    }
+                    app.rebuild_aggregated_home();
+                    app.is_refreshing_home = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    // ---- Navigation ----
+
+    pub fn navigate(&mut self, dest: Destination, cx: &mut Context<Self>) {
+        if let Destination::ServerControls { server_id } = &dest {
+            if !self.can_manage_server(server_id) {
+                return;
+            }
+            self.secondary.admin_snapshot = None;
+            self.secondary.admin_status = None;
+            self.secondary.admin_busy_action = None;
+            self.admin_tab = AdminTab::NowPlaying;
+            self.last_admin_poll = Instant::now();
+        }
+        if self.selection != dest {
+            self.remember_library_position();
+            self.nav_history.transition(
+                &mut self.selection,
+                dest.clone(),
+                crate::state::HistoryMode::Record,
+            );
+            self.prune_navigation_caches();
+        }
+        match dest {
+            Destination::Library {
+                server_id,
+                library_id,
+            } => self.open_library(server_id, library_id, cx),
+            Destination::Playlists => self.load_playlists(cx),
+            Destination::Explore => self.load_explore(cx),
+            Destination::Search | Destination::Discover if !self.secondary.explore_loaded => {
+                self.load_explore(cx)
+            }
+            Destination::LiveTv => self.load_live_tv(cx),
+            Destination::Downloads => self.load_downloads(cx),
+            Destination::WatchTogether => self.sync_wt_state(cx),
+            Destination::ServerControls { .. } => self.load_admin_dashboard(false, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn prune_navigation_caches(&mut self) {
+        crate::state::retain_navigation_views(
+            &self.nav_history,
+            &self.selection,
+            self.detail_view.catalog_key.as_deref(),
+            &mut self.person_views,
+            &mut self.catalog_views,
+        );
+        let routes = self
+            .nav_history
+            .iter()
+            .chain(std::iter::once(&self.selection));
+        self.detail_copy_groups.retain(|(server, item), _|
+            self.detail_view.available_copies.iter().any(|copy| &copy.server_id == server && &copy.item_id == item)
+            || routes.clone().any(|route| matches!(route,
+                Destination::MediaDetail { server_id, item_id } if server_id == server && item_id == item)));
+    }
+
+    pub fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        let destination = self.nav_history.pop().unwrap_or(Destination::Home);
+        if let Destination::MediaDetail { server_id, item_id } = &destination
+            && (self.detail_view.server_id != *server_id || self.detail_view.item_id != *item_id)
+        {
+            self.open_detail_with_history(
+                server_id.clone(),
+                item_id.clone(),
+                crate::state::HistoryMode::Preserve,
+                None,
+                cx,
+            );
+            return;
+        }
+        self.selection = destination;
+        if let Destination::ServerControls { server_id } = &self.selection {
+            if self.can_manage_server(server_id) {
+                self.secondary.admin_status = None;
+                self.secondary.admin_busy_action = None;
+                self.load_admin_dashboard(false, cx);
+            } else {
+                self.settings_tab = SettingsTab::Servers;
+                self.selection = Destination::Settings;
+            }
+        }
+        self.prune_navigation_caches();
+        cx.notify();
+    }
+
+    // ---- Library ----
+
+    pub fn open_library(&mut self, server_id: String, library_id: String, cx: &mut Context<Self>) {
+        let title = self
+            .libraries
+            .iter()
+            .find(|l| l.server_id == server_id && l.id == library_id)
+            .map(|l| l.title.clone())
+            .unwrap_or_else(|| "Library".into());
+        self.remember_library_position();
+        self.library_view = LibraryViewState {
+            server_id,
+            library_id,
+            title,
+            ..Default::default()
+        };
+        self.reload_library(cx);
+    }
+
+    fn remember_library_position(&mut self) {
+        let Some(scope) = &self.library_cache_scope else {
+            return;
+        };
+        if !self.library_view.has_snapshot {
+            return;
+        }
+        let first = self.library_grid.first_visible_item(156.0, 16.0);
+        let columns = self.library_grid.columns(156.0, 16.0).max(1);
+        let offset = -f32::from(self.library_scroll.offset().y);
+        self.library_cache.remember(
+            scope,
+            crate::library_cache::Position {
+                first_item: self
+                    .library_view
+                    .items
+                    .get(first)
+                    .map(|i| (i.server_id.clone(), i.id.clone())),
+                within_row: (offset - (first / columns) as f32 * 315.0).max(0.0),
+            },
+        );
+    }
+
+    fn show_library_snapshot(&mut self, snapshot: &crate::library_cache::Snapshot, restore: bool) {
+        self.library_snapshot = Some(snapshot.clone());
+        self.library_view.items = snapshot.items_for_letter(self.library_view.letter.as_deref());
+        self.library_view.total_count = if self.library_view.letter.is_some() {
+            Some(self.library_view.items.len() as i32)
+        } else {
+            snapshot.total_count
+        };
+        self.library_view.has_snapshot = true;
+        self.library_view.is_loading = false;
+        self.library_view.error = None;
+        if restore {
+            let position = self
+                .library_cache_scope
+                .as_ref()
+                .map(|scope| self.library_cache.position(scope))
+                .unwrap_or_default();
+            let index = position
+                .first_item
+                .and_then(|(server, id)| {
+                    self.library_view
+                        .items
+                        .iter()
+                        .position(|i| i.server_id == server && i.id == id)
+                })
+                .unwrap_or(0);
+            let columns = self.library_grid.columns(156.0, 16.0).max(1);
+            self.library_scroll.set_offset(gpui::point(
+                px(0.0),
+                px(-((index / columns) as f32 * 315.0 + position.within_row)),
+            ));
+        }
+    }
+
+    pub(crate) fn receive_library_snapshot(&mut self, snapshot: crate::library_cache::Snapshot) {
+        let already_visible = self.library_view.has_snapshot;
+        let changes_order = already_visible
+            && self
+                .library_snapshot
+                .as_ref()
+                .is_some_and(|source| !snapshot.same_order(&source.items));
+        if let Some(scope) = &self.library_cache_scope {
+            self.library_cache.insert(scope, snapshot.clone());
+        }
+        if changes_order {
+            self.pending_library_snapshot = Some(snapshot);
+        } else {
+            self.show_library_snapshot(&snapshot, !already_visible);
+            self.library_view.from_cache = false;
+        }
+        self.library_view.is_refreshing = false;
+        self.library_load_abort = None;
+    }
+
+    pub(crate) fn receive_library_refresh_error(&mut self, error: String) {
+        if self.library_view.has_snapshot {
+            self.library_view.refresh_error = Some(error);
+        } else {
+            self.library_view.error = Some(error);
+        }
+        self.library_view.is_loading = false;
+        self.library_view.is_refreshing = false;
+        self.library_load_abort = None;
+    }
+
+    pub fn apply_library_update(&mut self, cx: &mut Context<Self>) {
+        self.remember_library_position();
+        if let Some(snapshot) = self.pending_library_snapshot.take() {
+            self.show_library_snapshot(&snapshot, true);
+            self.library_view.from_cache = false;
+            cx.notify();
+        }
+    }
+
+    pub fn reload_library(&mut self, cx: &mut Context<Self>) {
+        self.load_library(false, cx);
+    }
+    pub fn refresh_library(&mut self, cx: &mut Context<Self>) {
+        self.load_library(true, cx);
+    }
+
+    fn load_library(&mut self, force: bool, cx: &mut Context<Self>) {
+        use crate::library_cache::{LoadEvent, Snapshot};
+        use cinlum_core::services::library_cache::{LibraryCacheScope, is_fresh, now_seconds};
+        self.remember_library_position();
+        self.library_artwork.cancel_queued();
+        self.library_artwork_target = None;
+        self.library_generation = self.library_generation.wrapping_add(1);
+        let generation = self.library_generation;
+        if let Some(previous) = self.library_load_abort.take() {
+            previous.abort();
+        }
+        let lv = &self.library_view;
+        let collections_mode = lv.collections_mode;
+        let query = LibraryQuery {
+            server_id: lv.server_id.clone(),
+            library_id: lv.library_id.clone(),
+            sort_by: lv.sort_by.clone(),
+            sort_descending: lv.sort_desc,
+            unwatched_only: lv.unwatched_only,
+            favorites_only: false,
+            genre: None,
+            year: None,
+            letter: None,
+            folder_mode: lv.folder_mode,
+            folder_id: None,
+            offset: 0,
+            limit: 2000,
+        };
+        let Some(server) = self.servers.iter().find(|s| s.id == query.server_id) else {
+            self.library_view.items = Default::default();
+            self.library_view.has_snapshot = false;
+            self.library_view.is_loading = false;
+            self.library_view.is_refreshing = false;
+            self.library_view.error = Some("This server is no longer connected.".into());
+            self.library_cache_scope = None;
+            self.pending_library_snapshot = None;
+            self.library_snapshot = None;
+            cx.notify();
+            return;
+        };
+        let scope = LibraryCacheScope::new(server, &query, collections_mode);
+        let server = server.clone();
+        let same_view =
+            self.library_cache_scope.as_ref() == Some(&scope) && self.library_view.has_snapshot;
+        self.library_cache_scope = Some(scope.clone());
+        self.pending_library_snapshot = None;
+        self.library_view.error = None;
+        self.library_view.refresh_error = None;
+        let memory = self.library_cache.get(&scope);
+        if let Some(snapshot) = &memory {
+            if !same_view {
+                self.show_library_snapshot(snapshot, true);
+            }
+            self.library_view.from_cache = true;
+            if !force && is_fresh(snapshot.saved_at, now_seconds()) {
+                self.library_view.is_refreshing = false;
+                cx.notify();
+                return;
+            }
+        } else if !same_view {
+            self.library_snapshot = None;
+            self.library_view.from_cache = false;
+            self.library_view.items = Default::default();
+            self.library_view.has_snapshot = false;
+            self.library_view.total_count = None;
+            self.library_view.is_loading = true;
+            self.library_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
+        self.library_view.is_refreshing = self.library_view.has_snapshot;
+        self.library_last_refresh = Instant::now();
+        self.library_scroll_forward = true;
+        self.library_previous_scroll_y = f32::from(self.library_scroll.offset().y);
+        cx.notify();
+        let engine = self.engine.clone();
+        let images = self.images.clone();
+        let artwork = self.library_artwork.clone();
+        let preview_version = artwork.version();
+        let runtime = self.tokio.clone();
+        let prefetch_first_page = !self.library_view.has_snapshot;
+        let job_scope = scope.clone();
+        let load_disk = memory.is_none() && !same_view;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request = self.tokio.spawn(async move {
+            if load_disk {
+                let worker = engine.clone();
+                let disk_scope = job_scope.clone();
+                if let Ok(Ok(Some(cached))) =
+                    tokio::task::spawn_blocking(move || worker.get_cached_library(&disk_scope))
+                        .await
+                {
+                    let fresh = is_fresh(cached.saved_at, now_seconds());
+                    let _ = sender.send(LoadEvent::Cached(Snapshot {
+                        items: Arc::new(cached.page.items),
+                        total_count: cached.page.total_count,
+                        saved_at: cached.saved_at,
+                        bytes: cached.bytes,
+                    }));
+                    if fresh && !force {
+                        let _ = sender.send(LoadEvent::Finished);
+                        return;
+                    }
+                }
+            }
+            let result = engine
+                .get_library_snapshot_for_server(server, query, collections_mode, move |items| {
+                    if prefetch_first_page {
+                        artwork.schedule_preview(
+                            preview_version,
+                            items
+                                .iter()
+                                .take(18)
+                                .filter_map(|item| item.thumb_url.clone())
+                                .collect(),
+                            images.clone(),
+                            &runtime,
+                        );
+                    }
+                })
+                .await;
+            match result {
+                Ok(page) => {
+                    let saved_at = now_seconds();
+                    let snapshot = tokio::task::spawn_blocking(move || {
+                        let bytes = engine
+                            .save_cached_library(&job_scope, &page, saved_at)
+                            .unwrap_or(page.items.len().saturating_mul(2048));
+                        Snapshot {
+                            items: Arc::new(page.items),
+                            total_count: page.total_count,
+                            saved_at,
+                            bytes,
+                        }
+                    })
+                    .await;
+                    if let Ok(snapshot) = snapshot {
+                        let _ = sender.send(LoadEvent::Fresh(snapshot));
+                    } else {
+                        let _ = sender.send(LoadEvent::Failed(
+                            "Couldn't finish loading the library.".into(),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send(LoadEvent::Failed(error.to_string()));
+                }
+            }
+        });
+        self.library_load_abort = Some(request.abort_handle());
+        cx.spawn(async move |weak, cx| {
+            while let Some(event) = receiver.recv().await {
+                let current = weak
+                    .update(cx, |app, cx| {
+                        if app.library_generation != generation
+                            || app.active_profile.as_ref().map(|p| p.id.as_str())
+                                != Some(scope.profile_id.as_str())
+                        {
+                            return false;
+                        }
+                        match event {
+                            LoadEvent::Cached(snapshot) => {
+                                app.library_cache.insert(&scope, snapshot.clone());
+                                app.show_library_snapshot(&snapshot, true);
+                                app.library_view.from_cache = true;
+                                app.library_view.is_refreshing =
+                                    force || !is_fresh(snapshot.saved_at, now_seconds());
+                            }
+                            LoadEvent::Fresh(snapshot) => app.receive_library_snapshot(snapshot),
+                            LoadEvent::Failed(error) => app.receive_library_refresh_error(error),
+                            LoadEvent::Finished => {
+                                app.library_load_abort = None;
+                                app.library_view.is_refreshing = false;
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    break;
+                }
+            }
+            if let Err(error) = request.await
+                && !error.is_cancelled()
+            {
+                let _ = weak.update(cx, |app, cx| {
+                    if app.library_generation == generation {
+                        app.library_view.is_loading = false;
+                        app.library_view.is_refreshing = false;
+                        app.library_load_abort = None;
+                        if !app.library_view.has_snapshot {
+                            app.library_view.error =
+                                Some("Library loading stopped. Please retry.".into());
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prefetch_library_artwork(&mut self) {
+        if !matches!(self.selection, Destination::Library { .. }) {
+            self.library_artwork_target = None;
+            self.library_artwork.cancel_queued();
+            return;
+        }
+        let visible = self.library_grid.visible_range(156.0, 16.0);
+        if visible.is_empty() || self.library_view.items.is_empty() {
+            if self.library_artwork_target.take().is_some() {
+                self.library_artwork.cancel_queued();
+            }
+            return;
+        }
+        let target = (
+            self.library_view.items.identity(),
+            visible.start,
+            visible.end,
+            self.library_scroll_forward,
+        );
+        if self.library_artwork_target == Some(target) {
+            return;
+        }
+        self.library_artwork_target = Some(target);
+        let ahead = crate::library_artwork::lookahead_range(
+            visible,
+            self.library_grid.columns(156.0, 16.0),
+            self.library_view.items.len(),
+            self.library_scroll_forward,
+        );
+        let urls = ahead
+            .filter_map(|index| {
+                self.library_view
+                    .items
+                    .get(index)
+                    .and_then(|item| item.thumb_url.clone())
+            })
+            .collect();
+        self.library_artwork
+            .schedule(urls, self.images.clone(), &self.tokio);
+    }
+
+    pub fn set_library_letter(&mut self, letter: Option<String>, cx: &mut Context<Self>) {
+        if self.library_view.letter == letter {
+            return;
+        }
+        self.library_view.letter = letter;
+        if let Some(snapshot) = self.library_snapshot.clone() {
+            self.show_library_snapshot(&snapshot, false);
+            self.library_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            self.library_scroll_forward = true;
+            self.library_previous_scroll_y = 0.0;
+            self.library_artwork_target = None;
+            self.library_artwork.cancel_queued();
+            cx.notify();
+        } else if self.library_view.is_loading {
+            // Apply this selection when the already-running full snapshot arrives.
+            cx.notify();
+        } else {
+            self.reload_library(cx);
+        }
+    }
+
+    pub fn cycle_library_sort(&mut self, cx: &mut Context<Self>) {
+        self.library_view.letter = None;
+        self.library_view.sort_by = match self.library_view.sort_by.as_str() {
+            "title" => "addedAt".into(),
+            "addedAt" => "year".into(),
+            "year" => "rating".into(),
+            _ => "title".into(),
+        };
+        self.reload_library(cx);
+    }
+
+    pub fn toggle_library_sort_dir(&mut self, cx: &mut Context<Self>) {
+        self.library_view.sort_desc = !self.library_view.sort_desc;
+        self.reload_library(cx);
+    }
+
+    pub fn toggle_library_unwatched(&mut self, cx: &mut Context<Self>) {
+        self.library_view.unwatched_only = !self.library_view.unwatched_only;
+        self.reload_library(cx);
+    }
+
+    pub fn toggle_library_collections(&mut self, cx: &mut Context<Self>) {
+        self.library_view.letter = None;
+        self.library_view.collections_mode = !self.library_view.collections_mode;
+        if self.library_view.collections_mode {
+            self.library_view.folder_mode = false;
+        }
+        self.reload_library(cx);
+    }
+
+    pub fn toggle_library_folders(&mut self, cx: &mut Context<Self>) {
+        self.library_view.letter = None;
+        self.library_view.folder_mode = !self.library_view.folder_mode;
+        if self.library_view.folder_mode {
+            self.library_view.collections_mode = false;
+        }
+        self.reload_library(cx);
+    }
+
+    pub fn shuffle_current_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sid = self.library_view.server_id.clone();
+        let lid = self.library_view.library_id.clone();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.shuffle_library(sid, lid).await })
+                .await;
+            if let Ok(Ok(items)) = res
+                && let Some(first) = items.into_iter().next()
+            {
+                let _ = weak.update_in(cx, |app, window, cx| {
+                    app.play_item(first, None, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- Media Detail ----
+
+    pub fn open_detail(&mut self, server_id: String, item_id: String, cx: &mut Context<Self>) {
+        self.open_detail_with_history(
+            server_id,
+            item_id,
+            crate::state::HistoryMode::Record,
+            None,
+            cx,
+        );
+    }
+
+    fn open_detail_with_history(
+        &mut self,
+        server_id: String,
+        item_id: String,
+        history: crate::state::HistoryMode,
+        catalog_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self
+            .all_hubs
+            .iter()
+            .flat_map(|h| &h.items)
+            .chain(self.library_view.items.iter())
+            .chain(&self.secondary.playlists)
+            .chain(
+                self.person_views
+                    .values()
+                    .flat_map(|v| v.detail.movies.iter().chain(&v.detail.shows)),
+            )
+            .chain(
+                self.catalog_views
+                    .values()
+                    .flat_map(|v| v.detail.local_items.iter()),
+            )
+            .chain(self.secondary.search_results.iter().flat_map(|r| {
+                r.movies
+                    .iter()
+                    .chain(&r.shows)
+                    .chain(&r.episodes)
+                    .chain(&r.music)
+            }))
+            .chain(
+                self.detail_view
+                    .detail
+                    .iter()
+                    .flat_map(|d| d.related.iter().chain(&d.children)),
+            )
+            .find(|i| i.server_id == server_id && i.id == item_id)
+            .cloned();
+        let available_copies = preview
+            .as_ref()
+            .filter(|item| !item.alternate_copies.is_empty())
+            .map(|item| {
+                let mut copies = vec![cinlum_core::ServerCopyRef {
+                    library_title: item.library_title.clone(),
+                    server_id: item.server_id.clone(),
+                    server_name: item.server_name.clone(),
+                    item_id: item.id.clone(),
+                    resolution: item.badges.resolution.clone(),
+                }];
+                copies.extend(item.alternate_copies.clone());
+                copies
+            })
+            .or_else(|| {
+                self.detail_copy_groups
+                    .get(&(server_id.clone(), item_id.clone()))
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                if self
+                    .detail_view
+                    .available_copies
+                    .iter()
+                    .any(|c| c.server_id == server_id && c.item_id == item_id)
+                {
+                    self.detail_view.available_copies.clone()
+                } else {
+                    vec![]
+                }
+            });
+        for copy in &available_copies {
+            self.detail_copy_groups.insert(
+                (copy.server_id.clone(), copy.item_id.clone()),
+                available_copies.clone(),
+            );
+        }
+        let key = (server_id.clone(), item_id.clone());
+        let cached = self.detail_cache.get(&key).cloned();
+        let has_cached_detail = cached.is_some();
+        self.nav_history.transition(
+            &mut self.selection,
+            Destination::MediaDetail {
+                server_id: server_id.clone(),
+                item_id: item_id.clone(),
+            },
+            history,
+        );
+        self.detail_view = DetailViewState {
+            server_id: server_id.clone(),
+            item_id: item_id.clone(),
+            is_loading: true,
+            available_copies,
+            catalog_key,
+            detail: cached.or_else(|| {
+                preview.map(|item| cinlum_core::MediaDetail {
+                    item,
+                    versions: vec![],
+                    chapters: vec![],
+                    markers: vec![],
+                    cast: vec![],
+                    directors: vec![],
+                    extras: vec![],
+                    related: vec![],
+                    children: vec![],
+                    tracker_scores: vec![],
+                })
+            }),
+            ..Default::default()
+        };
+        self.prune_navigation_caches();
+        if let Some(detail) = self.detail_view.detail.clone() {
+            self.accept_detail(detail, cx);
+        }
+        cx.notify();
+
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        // Profile ID prevents a request started by the previous profile from repopulating its cache.
+        let profile_id = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let sid = server_id.clone();
+            let iid = item_id.clone();
+            let first_engine = Arc::clone(&engine);
+            let overview = tk
+                .spawn(async move { first_engine.get_media_overview(sid, iid).await })
+                .await;
+            let overview_ok = matches!(&overview, Ok(Ok(_)));
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile_id {
+                    return;
+                }
+                if app.detail_view.server_id == server_id && app.detail_view.item_id == item_id {
+                    match overview {
+                        Ok(Ok(detail)) => {
+                            if !has_cached_detail {
+                                app.accept_detail(detail, cx);
+                            }
+                        }
+                        Ok(Err(e)) => app.detail_view.error = Some(e.to_string()),
+                        Err(e) => app.detail_view.error = Some(e.to_string()),
+                    }
+                    app.detail_view.is_loading = false;
+                    cx.notify();
+                }
+            });
+            if !overview_ok {
+                return;
+            }
+            let sid = server_id.clone();
+            let iid = item_id.clone();
+            let result = tk
+                .spawn(async move { engine.get_media_detail(sid, iid).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile_id {
+                    return;
+                }
+                if let Ok(Ok(detail)) = result {
+                    if app.detail_cache.len() >= 48 {
+                        app.detail_cache.clear();
+                    }
+                    app.detail_cache
+                        .insert((server_id.clone(), item_id.clone()), detail.clone());
+                    if app.detail_view.server_id == server_id && app.detail_view.item_id == item_id
+                    {
+                        app.accept_detail(detail, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn accept_detail(&mut self, detail: cinlum_core::MediaDetail, cx: &mut Context<Self>) {
+        let copy = crate::state::media_copy_ref(&detail.item);
+        self.detail_view.copy_badges.insert(
+            (copy.server_id.clone(), copy.item_id.clone()),
+            detail.item.badges.clone(),
+        );
+        self.detail_view.set_copy_versions(copy, &detail.versions);
+        for copy in self.detail_view.available_copies.clone() {
+            if !self
+                .detail_view
+                .playback_choices
+                .iter()
+                .any(|c| c.copy.server_id == copy.server_id && c.copy.item_id == copy.item_id)
+            {
+                self.detail_view.set_copy_versions(copy, &[]);
+            }
+        }
+        self.attach_detail_watchlist(&detail.item, cx);
+        if !self.detail_view.copies_loading_started
+            && matches!(detail.item.media_type, MediaType::Movie | MediaType::Show)
+        {
+            self.detail_view.copies_loading_started = true;
+            self.load_detail_copies(detail.item.clone(), cx);
+        }
+        let first_season = if detail.item.media_type == MediaType::Show
+            && self.detail_view.selected_season_id.is_none()
+        {
+            detail
+                .children
+                .first()
+                .map(|s| (s.server_id.clone(), s.id.clone()))
+        } else {
+            None
+        };
+        self.detail_view.error = None;
+        self.detail_view.detail = Some(detail);
+        if let Some((sid, season)) = first_season {
+            self.select_season(sid, season, cx);
+        }
+    }
+
+    fn load_detail_copies(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        let key = (
+            self.detail_view.server_id.clone(),
+            self.detail_view.item_id.clone(),
+        );
+        cx.spawn(async move |weak, cx| {
+            let response = tk
+                .spawn(async move {
+                    let mut copies = vec![crate::state::media_copy_ref(&item)];
+                    copies.extend(item.alternate_copies.clone());
+                    if let Ok(matches) = engine.find_media_copies(item).await {
+                        for found in matches {
+                            copies.push(crate::state::media_copy_ref(&found));
+                            copies.extend(found.alternate_copies);
+                        }
+                    }
+                    let mut unique = Vec::<cinlum_core::ServerCopyRef>::new();
+                    for copy in copies {
+                        if let Some(existing) = unique
+                            .iter_mut()
+                            .find(|c| c.server_id == copy.server_id && c.item_id == copy.item_id)
+                        {
+                            if copy.library_title.is_some() {
+                                existing.library_title = copy.library_title;
+                            }
+                        } else {
+                            unique.push(copy);
+                        }
+                    }
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for copy in unique {
+                        let engine = Arc::clone(&engine);
+                        tasks.spawn(async move {
+                            let overview = tokio::time::timeout(
+                                std::time::Duration::from_secs(6),
+                                engine.get_media_overview(
+                                    copy.server_id.clone(),
+                                    copy.item_id.clone(),
+                                ),
+                            )
+                            .await;
+                            let detail = overview.ok().and_then(Result::ok);
+                            (copy, detail)
+                        });
+                    }
+                    let mut resolved = Vec::new();
+                    while let Some(result) = tasks.join_next().await {
+                        if let Ok(copy) = result {
+                            resolved.push(copy);
+                        }
+                    }
+                    resolved
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile {
+                    return;
+                }
+                if (
+                    app.detail_view.server_id.clone(),
+                    app.detail_view.item_id.clone(),
+                ) != key
+                {
+                    return;
+                }
+                if let Ok(copies) = response {
+                    for (mut copy, detail) in copies {
+                        if let Some(detail) = &detail {
+                            app.detail_view.copy_badges.insert(
+                                (copy.server_id.clone(), copy.item_id.clone()),
+                                detail.item.badges.clone(),
+                            );
+                            copy.library_title =
+                                detail.item.library_title.clone().or(copy.library_title);
+                            app.detail_view
+                                .set_copy_versions(copy.clone(), &detail.versions);
+                        } else if !app.detail_view.playback_choices.iter().any(|c| {
+                            c.copy.server_id == copy.server_id && c.copy.item_id == copy.item_id
+                        }) {
+                            app.detail_view.set_copy_versions(copy.clone(), &[]);
+                        }
+                        if let Some(existing) =
+                            app.detail_view.available_copies.iter_mut().find(|c| {
+                                c.server_id == copy.server_id && c.item_id == copy.item_id
+                            })
+                        {
+                            *existing = copy;
+                        } else {
+                            app.detail_view.available_copies.push(copy);
+                        }
+                    }
+                    for copy in &app.detail_view.available_copies {
+                        app.detail_copy_groups.insert(
+                            (copy.server_id.clone(), copy.item_id.clone()),
+                            app.detail_view.available_copies.clone(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn attach_detail_watchlist(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
+        if self.detail_view.catalog_key.is_some()
+            || !matches!(item.media_type, MediaType::Movie | MediaType::Show)
+        {
+            return;
+        }
+        let existing = self
+            .secondary
+            .explore_rows
+            .iter()
+            .flat_map(|r| &r.items)
+            .find(|c| {
+                c.source == cinlum_core::CatalogSource::PlexDiscover
+                    && cinlum_core::services::versions::matches_title(
+                        c.media_type,
+                        &c.external_ids,
+                        &c.title,
+                        c.year,
+                        item,
+                    )
+            })
+            .cloned();
+        let catalog = existing.or_else(|| {
+            let guid = item.external_ids.plex_guid.as_deref()?;
+            if !guid.starts_with("plex://") {
+                return None;
+            }
+            Some(cinlum_core::CatalogItem {
+                id: guid.rsplit('/').next()?.into(),
+                source: cinlum_core::CatalogSource::PlexDiscover,
+                media_type: item.media_type,
+                title: item.title.clone(),
+                year: item.year,
+                summary: item.summary.clone(),
+                poster_url: item.thumb_url.clone(),
+                backdrop_url: item.art_url.clone(),
+                rating: item.rating,
+                external_ids: item.external_ids.clone(),
+                in_watchlist: false,
+                seerr_status: None,
+                matched_local_items: vec![],
+            })
+        });
+        if let Some(item) = catalog {
+            let key = format!("{:?}:{:?}:{}", item.source, item.media_type, item.id);
+            self.catalog_views.entry(key.clone()).or_insert_with(|| {
+                crate::state::CatalogViewState {
+                    detail: cinlum_core::CatalogDetail {
+                        metadata_error: None,
+                        item,
+                        genres: vec![],
+                        cast: vec![],
+                        seasons: vec![],
+                        recommendations: vec![],
+                        local_items: vec![],
+                    },
+                    loading: false,
+                    error: None,
+                    watchlist_busy: false,
+                }
+            });
+            self.detail_view.catalog_key = Some(key);
+            if !self.secondary.explore_loaded {
+                self.load_explore(cx);
+            }
+        }
+    }
+
+    pub fn select_season(&mut self, server_id: String, season_id: String, cx: &mut Context<Self>) {
+        self.detail_view.selected_season_id = Some(season_id.clone());
+        self.detail_view.episodes.clear();
+        cx.notify();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let sid = server_id.clone();
+            let season = season_id.clone();
+            let res = tk
+                .spawn(async move { engine.get_media_overview(sid, season).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.detail_view.server_id != server_id
+                    || app.detail_view.selected_season_id.as_deref() != Some(&season_id)
+                {
+                    return;
+                }
+                if let Ok(Ok(season_detail)) = res {
+                    app.detail_view.episodes = season_detail.children;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_watched(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        let next = !item.is_watched;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let sid = item.server_id.clone();
+        let iid = item.id.clone();
+        cx.spawn(async move |weak, cx| {
+            let _ = tk
+                .spawn(async move { engine.set_watched(sid, iid, next).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if let Some(d) = &mut app.detail_view.detail
+                    && d.item.id == item.id
+                {
+                    d.item.is_watched = next;
+                }
+                app.library_cache.expire_server(&item.server_id);
+                app.refresh_all(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_favorite(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        let next = !item.is_favorite;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let sid = item.server_id.clone();
+        let iid = item.id.clone();
+        cx.spawn(async move |weak, cx| {
+            let _ = tk
+                .spawn(async move { engine.set_favorite(sid, iid, next).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if let Some(d) = &mut app.detail_view.detail
+                    && d.item.id == item.id
+                {
+                    d.item.is_favorite = next;
+                }
+                app.library_cache.expire_server(&item.server_id);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Video & Audio Playback ----
+
+    pub fn play_by_id(
+        &mut self,
+        server_id: String,
+        item_id: String,
+        fallback_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        let generation = self.playback_generation;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let sid = server_id.clone();
+        let iid = item_id.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let det = tk
+                .spawn(async move { engine.get_media_playback_detail(sid, iid).await })
+                .await;
+            let _ = weak.update_in(cx, |app, window, cx| {
+                if app.playback_generation != generation {
+                    return;
+                }
+                if let Ok(Ok(detail)) = det {
+                    app.play_item(detail.item, None, window, cx);
+                } else {
+                    app.error_banner = Some(format!("Failed to load {fallback_title}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn play_item(
+        &mut self,
+        item: MediaItem,
+        version_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if item.media_type == MediaType::Track {
+            self.play_audio_tracks(vec![item], 0, window, cx);
+            return;
+        }
+        self.stop_audio(cx);
+        // A saved library can wait; don't compete with starting a video for server bandwidth.
+        if self.library_view.is_refreshing {
+            self.library_generation = self.library_generation.wrapping_add(1);
+            if let Some(request) = self.library_load_abort.take() {
+                request.abort();
+            }
+            self.library_view.is_refreshing = false;
+        }
+        let item = if version_id.is_none() {
+            let mut selected = crate::state::media_copy_ref(&item);
+            for copy in &item.alternate_copies {
+                if cinlum_core::services::versions::resolution_rank(copy.resolution.as_deref())
+                    > cinlum_core::services::versions::resolution_rank(
+                        selected.resolution.as_deref(),
+                    )
+                {
+                    selected = copy.clone();
+                }
+            }
+            crate::state::DetailPlaybackChoice {
+                resolution: selected.resolution.clone(),
+                copy: selected,
+                version_id: None,
+                format: String::new(),
+            }
+            .item(&item)
+        } else {
+            item
+        };
+        // A media change keeps the overlay, renderer, PiP and last frame alive.
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        let was_playing = self.active_video.as_ref().is_some_and(|v| v.is_playing);
+        let continuation =
+            self.active_video
+                .as_ref()
+                .map(|v| crate::player_actions::PlaybackRestore {
+                    server_id: item.server_id.clone(),
+                    item_id: item.id.clone(),
+                    position_ms: item.view_offset_ms,
+                    playing: true,
+                    volume: v.volume,
+                    muted: v.is_muted,
+                    speed: v.speed,
+                    zoom: v.zoom,
+                    fit: v.fit_mode,
+                    audio_delay_ms: v.audio_delay_ms,
+                    subtitle_delay_ms: v.subtitle_delay_ms,
+                    subtitle_position: v.subtitle_position,
+                    sleep_deadline: v.sleep_deadline,
+                    sleep_at_end: v.sleep_at_end,
+                });
+        if let Some(v) = &mut self.active_video {
+            v.transitioning = true;
+            v.is_buffering = true;
+            if let Some(player) = &v.player {
+                player.set_flag("pause", true);
+            }
+        }
+        cx.notify();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let sid = item.server_id.clone();
+        let iid = item.id.clone();
+        let quality = self.settings.transcode_quality;
+        let settings = self.settings.clone();
+        let generation = self.playback_generation;
+        let restore = self
+            .playback_restore
+            .take()
+            .filter(|r| r.server_id == sid && r.item_id == iid)
+            .or(continuation);
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    let (detail, mut session) = engine
+                        .prepare_video_playback(sid, iid, version_id, quality)
+                        .await?;
+                    let resolved_item = detail.as_ref().map(|d| d.item.clone()).unwrap_or(item);
+                    if let Some(r) = &restore {
+                        session.resume_position_ms = r.position_ms;
+                    }
+                    Ok::<_, cinlum_core::CinlumError>((resolved_item, detail, session, restore))
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |app, window, cx| {
+                if app.playback_generation != generation {
+                    return;
+                }
+                match res {
+                    Ok(Ok((resolved_item, detail, mut session, restore))) => {
+                        if let Some(room) = app
+                            .secondary
+                            .wt_state
+                            .as_ref()
+                            .filter(|r| r.is_connected && !r.is_host)
+                        {
+                            session.resume_position_ms =
+                                (room.position_ms + room.local_offset_ms).max(0);
+                        }
+                        if resolved_item.media_type == MediaType::Track {
+                            app.play_audio_tracks(vec![resolved_item], 0, window, cx);
+                            return;
+                        }
+                        let selected_audio_id = session
+                            .audio_streams
+                            .iter()
+                            .find(|s| s.is_selected)
+                            .or_else(|| session.audio_streams.first())
+                            .map(|s| s.id.clone());
+                        let selected_subtitle_id = session
+                            .subtitle_streams
+                            .iter()
+                            .find(|s| s.is_selected)
+                            .map(|s| s.id.clone());
+
+                        let audio_ord = selected_audio_id
+                            .as_deref()
+                            .and_then(|aid| session.audio_streams.iter().position(|s| s.id == aid));
+                        let embedded_subs: Vec<&MediaStream> = session
+                            .subtitle_streams
+                            .iter()
+                            .filter(|s| !s.is_external)
+                            .collect();
+                        let sel_sub_obj = selected_subtitle_id
+                            .as_deref()
+                            .and_then(|sid| session.subtitle_streams.iter().find(|s| s.id == sid));
+                        let sub_ord = sel_sub_obj.and_then(|sub| {
+                            if sub.is_external {
+                                None
+                            } else {
+                                embedded_subs.iter().position(|s| s.id == sub.id)
+                            }
+                        });
+                        let ext_sub = sel_sub_obj
+                            .filter(|s| s.is_external)
+                            .and_then(|s| s.external_url.as_deref());
+
+                        let previous_player =
+                            app.active_video.as_ref().and_then(|v| v.player.clone());
+                        let loaded = if let Some(player) = previous_player {
+                            player
+                                .load_video(&session, &settings, audio_ord, sub_ord, ext_sub)
+                                .map(|_| player)
+                        } else {
+                            MpvPlayer::start_video(&session, &settings, audio_ord, sub_ord, ext_sub)
+                        };
+                        if app.active_video.is_some()
+                            && let Err(error) = &loaded
+                        {
+                            app.resume_after_failed_transition(was_playing);
+                            app.error_banner = Some(format!("Playback failed: {error}"));
+                            cx.notify();
+                            return;
+                        }
+                        let (player, error) = match loaded {
+                            Ok(player) => (Some(player), None),
+                            Err(error) => (None, Some(error.to_string())),
+                        };
+                        let previous_frame = app
+                            .active_video
+                            .as_mut()
+                            .and_then(|v| v.current_frame.take());
+                        if let Some(v) = &app.active_video {
+                            let engine = app.engine.clone();
+                            let profile = app
+                                .active_profile
+                                .as_ref()
+                                .map(|p| p.id.clone())
+                                .unwrap_or_default();
+                            let (server, id, pos, duration) = (
+                                v.item.server_id.clone(),
+                                v.item.id.clone(),
+                                v.current_time_ms,
+                                v.duration_ms,
+                            );
+                            app.tokio.spawn(async move {
+                                let _ = engine
+                                    .report_progress_for_profile(
+                                        profile,
+                                        server,
+                                        id,
+                                        pos,
+                                        duration,
+                                        "stopped".into(),
+                                    )
+                                    .await;
+                            });
+                        }
+
+                        if let Some(wt) = &app.secondary.wt_state
+                            && wt.is_connected
+                        {
+                            if wt.is_host {
+                                app.engine.wt_set_media(
+                                    resolved_item.clone(),
+                                    Some(session.version_id.clone()),
+                                    session.resume_position_ms,
+                                );
+                            } else {
+                                app.engine
+                                    .wt_report_status("ready".into(), Some("matched".into()));
+                            }
+                        }
+
+                        app.engine.update_discord_presence(
+                            resolved_item.title.clone(),
+                            resolved_item
+                                .grandparent_title
+                                .clone()
+                                .or_else(|| resolved_item.subtitle.clone()),
+                            true,
+                            Some(
+                                ((resolved_item.duration_ms - session.resume_position_ms).max(0))
+                                    / 1000,
+                            ),
+                        );
+
+                        app.active_video = Some(ActiveVideoState {
+                            transitioning: false,
+                            menu_trigger: None,
+                            menu_anchor: Default::default(),
+                            duration_ms: resolved_item.duration_ms,
+                            current_time_ms: session.resume_position_ms,
+                            item: resolved_item,
+                            detail,
+                            session,
+                            player,
+                            current_frame: previous_frame,
+                            is_playing: error.is_none(),
+                            is_buffering: error.is_none(),
+                            volume: 1.0,
+                            is_muted: false,
+                            speed: 1.0,
+                            zoom: 1.0,
+                            fit_mode: crate::state::VideoFit::Fit,
+                            panel: None,
+                            audio_delay_ms: 0,
+                            subtitle_delay_ms: 0,
+                            subtitle_position: 100,
+                            audio_devices: vec![],
+                            audio_device: "auto".into(),
+                            queue: vec![],
+                            sleep_deadline: None,
+                            sleep_at_end: false,
+                            pending_surface_click: None,
+                            next_up_cancelled: false,
+                            buffered_until_ms: 0,
+                            active_skip_key: None,
+                            cancelled_auto_skip: HashSet::new(),
+                            dismissed_skips: HashSet::new(),
+                            seek_dragging: false,
+                            volume_dragging: false,
+                            seek_preview_ms: None,
+                            seek_preview_x: 0.0,
+                            bif: None,
+                            bif_preview_index: None,
+                            bif_preview: None,
+                            online_subtitles: vec![],
+                            subtitle_search_busy: false,
+                            subtitle_search_error: None,
+                            selected_audio_id,
+                            selected_subtitle_id,
+                            show_controls: true,
+                            show_audio_menu: false,
+                            show_sub_menu: false,
+                            show_chapters_menu: false,
+                            last_interaction: Instant::now(),
+                            playback_feedback: None,
+                            osd_toast: None,
+                            toast_expires_at: None,
+                            scrub_bounds: Arc::new(Mutex::new(None)),
+                            volume_bounds: Arc::new(Mutex::new(None)),
+                            error,
+                            last_reported_ms: -1,
+                            ended_notified: false,
+                            active_skip: None,
+                            auto_skip_started_epoch_ms: None,
+                        });
+                        app.initialize_player_controls(restore, window, cx);
+                        if let Some(room) = app
+                            .secondary
+                            .wt_state
+                            .as_ref()
+                            .filter(|r| r.is_connected && !r.is_host)
+                            && let Some(video) = &mut app.active_video
+                        {
+                            video.speed = room.playback_rate;
+                            video.is_playing = room.is_playing;
+                            if let Some(player) = &video.player {
+                                player.command(&[
+                                    "seek",
+                                    &format!(
+                                        "{:.3}",
+                                        (room.position_ms + room.local_offset_ms).max(0) as f64
+                                            / 1000.0
+                                    ),
+                                    "absolute",
+                                ]);
+                                player.set_double("speed", room.playback_rate);
+                                player.set_flag("pause", !room.is_playing);
+                            }
+                        }
+                        window.focus(&app.focus_handle, cx);
+                        cx.notify();
+                    }
+                    Ok(Err(e)) => {
+                        app.resume_after_failed_transition(was_playing);
+                        app.error_banner = Some(format!("Playback failed: {e}"));
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.resume_after_failed_transition(was_playing);
+                        app.error_banner = Some(format!("Playback task error: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn resume_after_failed_transition(&mut self, was_playing: bool) {
+        if let Some(v) = &mut self.active_video {
+            v.transitioning = false;
+            v.is_buffering = false;
+            Self::set_video_toast(v, "Could not switch media. Continuing the previous video.");
+            if let Some(player) = &v.player {
+                player.set_flag("pause", !was_playing);
+            }
+        }
+    }
+
+    pub fn close_video_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mini_player.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        self.video_return_from_pip(cx);
+        if let Some(mut v) = self.active_video.take() {
+            if let Some(old_frame) = v.current_frame.take() {
+                let _ = window.drop_image(old_frame);
+            }
+            if v.duration_ms > 0 {
+                let engine = Arc::clone(&self.engine);
+                let sid = v.item.server_id.clone();
+                let iid = v.item.id.clone();
+                let pos = v.current_time_ms;
+                let dur = v.duration_ms;
+                let profile_id = self
+                    .active_profile
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
+                self.tokio.spawn(async move {
+                    let _ = engine
+                        .report_progress_for_profile(
+                            profile_id,
+                            sid,
+                            iid,
+                            pos,
+                            dur,
+                            "stopped".into(),
+                        )
+                        .await;
+                });
+            }
+            self.library_cache.expire_server(&v.item.server_id);
+            if let Some(player) = &v.player {
+                player.stop_immediately();
+            }
+            drop(v.player);
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|r| r.is_connected)
+            {
+                self.engine.wt_report_status("idle".into(), None);
+            }
+            self.engine.clear_discord_presence();
+            self.refresh_all(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn video_touch_hud(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            let was_hidden = !v.show_controls;
+            v.show_controls = true;
+            v.last_interaction = Instant::now();
+            if was_hidden {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn set_video_toast(v: &mut ActiveVideoState, msg: impl Into<String>) {
+        v.osd_toast = Some(msg.into());
+        v.toast_expires_at = Some(Instant::now() + Duration::from_millis(1600));
+        v.show_controls = true;
+        v.last_interaction = Instant::now();
+    }
+
+    pub fn video_toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if !self.can_control_video() {
+            return;
+        }
+        let mut report = None;
+        if let Some(v) = &mut self.active_video {
+            let next_pause = v.is_playing;
+            if let Some(p) = &v.player {
+                p.set_flag("pause", next_pause);
+            }
+            v.is_playing = !next_pause;
+            v.playback_feedback = Some(crate::state::PlaybackFeedback {
+                playing: v.is_playing,
+                started: Instant::now(),
+            });
+            v.osd_toast = None;
+            v.toast_expires_at = None;
+            v.show_controls = true;
+            v.last_interaction = Instant::now();
+            if v.duration_ms > 0 {
+                report = Some((
+                    v.item.server_id.clone(),
+                    v.item.id.clone(),
+                    v.current_time_ms,
+                    v.duration_ms,
+                    if v.is_playing { "playing" } else { "paused" }.to_string(),
+                ));
+            }
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|r| r.is_connected)
+            {
+                if v.is_playing {
+                    self.engine.wt_play();
+                } else {
+                    self.engine.wt_pause(v.current_time_ms);
+                }
+            }
+        }
+        if let Some((sid, iid, pos, dur, st)) = report {
+            let engine = Arc::clone(&self.engine);
+            let profile_id = self
+                .active_profile
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            self.tokio.spawn(async move {
+                let _ = engine
+                    .report_progress_for_profile(profile_id, sid, iid, pos, dur, st)
+                    .await;
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn video_seek_to_ms(&mut self, target_ms: i64, cx: &mut Context<Self>) {
+        if !self.can_control_video() {
+            return;
+        }
+        if let Some(v) = &mut self.active_video {
+            let target = crate::playback::bounded_seek(target_ms, v.duration_ms);
+            v.dismissed_skips.clear();
+            v.auto_skip_started_epoch_ms = None;
+            v.current_time_ms = target;
+            if let Some(p) = &v.player {
+                p.command(&[
+                    "seek",
+                    &format!("{:.3}", target as f64 / 1000.0),
+                    "absolute",
+                ]);
+            }
+            v.osd_toast = None;
+            v.toast_expires_at = None;
+            v.show_controls = true;
+            v.last_interaction = Instant::now();
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|r| r.is_connected)
+            {
+                self.engine.wt_seek(target);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_seek_relative(&mut self, delta_secs: f64, cx: &mut Context<Self>) {
+        if !self.can_control_video() {
+            return;
+        }
+        if let Some(v) = &mut self.active_video {
+            let target = crate::playback::bounded_seek(
+                v.current_time_ms + (delta_secs * 1000.0) as i64,
+                v.duration_ms,
+            );
+            v.dismissed_skips.clear();
+            v.auto_skip_started_epoch_ms = None;
+            v.current_time_ms = target;
+            if let Some(p) = &v.player {
+                p.command(&[
+                    "seek",
+                    &format!("{:.3}", target as f64 / 1000.0),
+                    "absolute",
+                ]);
+            }
+            Self::set_video_toast(
+                v,
+                if delta_secs >= 0.0 {
+                    format!("+{}s", delta_secs as i32)
+                } else {
+                    format!("{}s", delta_secs as i32)
+                },
+            );
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|r| r.is_connected)
+            {
+                self.engine.wt_seek(target);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.is_muted = !v.is_muted;
+            if let Some(p) = &v.player {
+                p.set_flag("mute", v.is_muted);
+            }
+            Self::set_video_toast(v, if v.is_muted { "Muted" } else { "Unmuted" });
+            cx.notify();
+        }
+    }
+
+    pub fn video_set_volume(&mut self, vol: f64, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.volume = vol.clamp(0.0, 1.0);
+            v.is_muted = v.volume <= 0.005;
+            if let Some(p) = &v.player {
+                p.set_flag("mute", v.is_muted);
+                p.set_double("volume", v.volume * 100.0);
+            }
+            Self::set_video_toast(v, format!("Volume {}%", (v.volume * 100.0) as i32));
+            cx.notify();
+        }
+    }
+
+    pub fn video_adjust_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let next = self
+            .active_video
+            .as_ref()
+            .map(|v| v.volume + delta)
+            .unwrap_or(1.0);
+        self.video_set_volume(next, cx);
+    }
+
+    pub fn video_select_audio(
+        &mut self,
+        stream_id: String,
+        ordinal: usize,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(v) = &mut self.active_video {
+            v.selected_audio_id = Some(stream_id);
+            v.show_audio_menu = false;
+            if let Some(p) = &v.player {
+                p.set_string("aid", &(ordinal + 1).to_string());
+            }
+            Self::set_video_toast(v, format!("Audio: {title}"));
+            self.remember_video_tracks();
+            cx.notify();
+        }
+    }
+
+    pub fn video_select_subtitle(&mut self, stream: Option<MediaStream>, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.active_video {
+            v.selected_subtitle_id = stream.as_ref().map(|s| s.id.clone());
+            v.show_sub_menu = false;
+            if let Some(p) = &v.player {
+                match &stream {
+                    Some(st) => {
+                        if st.is_external {
+                            if let Some(url) = &st.external_url {
+                                p.select_subtitle_track(None, Some(url));
+                            }
+                        } else {
+                            let embedded: Vec<&MediaStream> = v
+                                .session
+                                .subtitle_streams
+                                .iter()
+                                .filter(|s| !s.is_external)
+                                .collect();
+                            if let Some(idx) = embedded.iter().position(|s| s.id == st.id) {
+                                p.select_subtitle_track(Some(idx), None);
+                            }
+                        }
+                    }
+                    None => p.set_string("sid", "no"),
+                }
+            }
+            let msg = match stream {
+                Some(st) => format!("Subtitles: {}", st.display_title),
+                None => "Subtitles Off".into(),
+            };
+            Self::set_video_toast(v, msg);
+            self.remember_video_tracks();
+            cx.notify();
+        }
+    }
+
+    pub fn video_skip_active_marker(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self
+            .active_video
+            .as_ref()
+            .and_then(|v| v.active_skip.clone())
+        {
+            self.video_seek_to_ms(prompt.target_ms, cx);
+            if let Some(v) = &mut self.active_video {
+                v.active_skip = None;
+                Self::set_video_toast(v, format!("Skipped ({})", prompt.label));
+            }
+        }
+    }
+
+    // ---- Audio / Audiobook Playback ----
+
+    pub fn play_audio_tracks(
+        &mut self,
+        tracks: Vec<MediaItem>,
+        start_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_video_player(window, cx);
+        self.stop_audio(cx);
+        if tracks.is_empty() {
+            return;
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        self.active_audio = Some(ActiveAudioState {
+            queue: tracks,
+            current_index: idx,
+            player: None,
+            current_time_ms: 0,
+            duration_ms: 0,
+            is_playing: false,
+            lyrics: vec![],
+            show_lyrics: false,
+            last_reported_ms: -1,
+            error: None,
+        });
+        self.load_current_audio_track(cx);
+    }
+
+    fn load_current_audio_track(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self
+            .active_audio
+            .as_ref()
+            .and_then(|a| a.current_track())
+            .cloned()
+        else {
+            return;
+        };
+        self.audio_generation = self.audio_generation.wrapping_add(1);
+        let generation = self.audio_generation;
+        if let Some(player) = self.active_audio.as_mut().and_then(|a| a.player.take()) {
+            player.stop_immediately();
+        }
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let settings = self.settings.clone();
+        let sid = track.server_id.clone();
+        let iid = track.id.clone();
+
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    let sess = engine
+                        .start_playback_session(
+                            sid.clone(),
+                            iid.clone(),
+                            None,
+                            cinlum_core::TranscodeQuality::Original,
+                        )
+                        .await?;
+                    let lyrics = engine.get_track_lyrics(sid, iid).await.unwrap_or_default();
+                    Ok::<_, cinlum_core::CinlumError>((sess, lyrics))
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.audio_generation != generation
+                    || app
+                        .active_audio
+                        .as_ref()
+                        .and_then(|a| a.current_track())
+                        .is_none_or(|current| {
+                            current.server_id != track.server_id || current.id != track.id
+                        })
+                {
+                    return;
+                }
+                if let Some(a) = &mut app.active_audio {
+                    match res {
+                        Ok(Ok((session, lyrics))) => {
+                            a.lyrics = lyrics;
+                            a.duration_ms = track.duration_ms;
+                            a.current_time_ms = session.resume_position_ms;
+                            a.last_reported_ms = -1;
+                            match MpvPlayer::start_audio(&session, &settings) {
+                                Ok(p) => {
+                                    a.player = Some(p);
+                                    a.is_playing = true;
+                                    a.error = None;
+                                }
+                                Err(e) => {
+                                    a.error = Some(e.to_string());
+                                    app.error_banner = Some(e.to_string());
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => app.error_banner = Some(e.to_string()),
+                        Err(e) => app.error_banner = Some(e.to_string()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn audio_toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = &mut self.active_audio {
+            let next_pause = a.is_playing;
+            if let Some(p) = &a.player {
+                p.set_flag("pause", next_pause);
+            }
+            a.is_playing = !next_pause;
+            cx.notify();
+        }
+    }
+
+    pub fn audio_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = &mut self.active_audio {
+            if a.current_index + 1 < a.queue.len() {
+                a.current_index += 1;
+                self.load_current_audio_track(cx);
+            } else {
+                self.stop_audio(cx);
+            }
+        }
+    }
+
+    pub fn audio_prev(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = &mut self.active_audio
+            && a.current_index > 0
+        {
+            a.current_index -= 1;
+            self.load_current_audio_track(cx);
+        }
+    }
+
+    pub fn stop_audio(&mut self, cx: &mut Context<Self>) {
+        self.audio_generation = self.audio_generation.wrapping_add(1);
+        if let Some(a) = self.active_audio.take() {
+            if let Some(track) = a.current_track()
+                && a.duration_ms > 0
+            {
+                let engine = Arc::clone(&self.engine);
+                let sid = track.server_id.clone();
+                let iid = track.id.clone();
+                let pos = a.current_time_ms;
+                let dur = a.duration_ms;
+                let profile_id = self
+                    .active_profile
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
+                self.tokio.spawn(async move {
+                    let _ = engine
+                        .report_progress_for_profile(
+                            profile_id,
+                            sid,
+                            iid,
+                            pos,
+                            dur,
+                            "stopped".into(),
+                        )
+                        .await;
+                });
+            }
+            if let Some(player) = &a.player {
+                player.stop_immediately();
+            }
+            drop(a.player);
+        }
+        cx.notify();
+    }
+
+    // ---- Search, Explore, Playlists, Live TV, Downloads ----
+
+    pub fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).text().to_string();
+        self.schedule_search(query, false, cx);
+    }
+
+    pub fn schedule_search(&mut self, query: String, debounce: bool, cx: &mut Context<Self>) {
+        // Dropping the owner cancels its debounce and the JoinSet of HTTP requests.
+        // A generation check alone only hid old results while old searches kept running.
+        self.search_task = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        let query = query.trim().to_string();
+        self.search_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.secondary.search_query = query.clone();
+        self.secondary.search_results = None;
+        self.secondary.catalog_search.clear();
+        self.secondary.catalog_search_loading = false;
+        self.secondary.catalog_search_error = None;
+        self.secondary.search_error = None;
+        self.secondary.search_loading = !query.is_empty();
+        cx.notify();
+        if query.is_empty() {
+            return;
+        }
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let servers: Vec<_> = self.servers.iter().map(|s| s.id.clone()).collect();
+        self.search_task = Some(cx.spawn(async move |weak, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+            }
+            if !weak
+                .read_with(cx, |app, _| app.search_generation == generation)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let mut requests = tokio::task::JoinSet::new();
+            for id in &servers {
+                let engine = Arc::clone(&engine);
+                let query = query.clone();
+                let id = id.clone();
+                requests.spawn_on(async move { engine.search_server(id, query).await }, &tk);
+            }
+            let mut received = 0;
+            let mut succeeded = 0;
+            while let Some(response) = requests.join_next().await {
+                let response = match response {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(error) => Err(format!("Search task failed: {error}")),
+                };
+                received += 1;
+                let current = weak
+                    .update(cx, |app, cx| {
+                        if app.search_generation != generation {
+                            return false;
+                        }
+                        app.secondary.search_loading = received < servers.len();
+                        match response {
+                            Ok(mut result) => {
+                                succeeded += 1;
+                                let all = app.secondary.search_results.get_or_insert_with(|| {
+                                    cinlum_core::SearchResults {
+                                        movies: vec![],
+                                        shows: vec![],
+                                        episodes: vec![],
+                                        music: vec![],
+                                        people: vec![],
+                                    }
+                                });
+                                all.movies.append(&mut result.movies);
+                                all.shows.append(&mut result.shows);
+                                all.episodes.append(&mut result.episodes);
+                                all.music.append(&mut result.music);
+                                all.people.append(&mut result.people);
+                                all.movies =
+                                    cinlum_core::services::dedup::deduplicate_continue_watching(
+                                        std::mem::take(&mut all.movies),
+                                    );
+                                all.shows =
+                                    cinlum_core::services::dedup::deduplicate_continue_watching(
+                                        std::mem::take(&mut all.shows),
+                                    );
+                                all.episodes =
+                                    cinlum_core::services::dedup::deduplicate_continue_watching(
+                                        std::mem::take(&mut all.episodes),
+                                    );
+                                all.music =
+                                    cinlum_core::services::dedup::deduplicate_continue_watching(
+                                        std::mem::take(&mut all.music),
+                                    );
+                                let mut seen = HashSet::new();
+                                all.people.retain(|p| seen.insert(p.name.to_lowercase()));
+                                app.secondary.search_error = None;
+                            }
+                            Err(error) => {
+                                if succeeded == 0 {
+                                    app.secondary.search_error = Some(error.to_string());
+                                }
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
+            if servers.is_empty() {
+                let _ = weak.update(cx, |app, cx| {
+                    if app.search_generation == generation {
+                        app.secondary.search_loading = false;
+                        app.secondary.search_results = Some(cinlum_core::SearchResults {
+                            movies: vec![],
+                            shows: vec![],
+                            episodes: vec![],
+                            music: vec![],
+                            people: vec![],
+                        });
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
+    pub fn open_person(
+        &mut self,
+        source: Option<String>,
+        person: cinlum_core::PersonCredit,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{:?}:{}:{}", source, person.id, person.name);
+        self.navigate(Destination::PersonDetail { key: key.clone() }, cx);
+        if self
+            .person_views
+            .get(&key)
+            .is_some_and(|s| s.error.is_none())
+        {
+            return;
+        }
+        self.person_views.insert(
+            key.clone(),
+            crate::state::PersonViewState {
+                detail: cinlum_core::PersonDetail {
+                    person: person.clone(),
+                    biography: None,
+                    birthday: None,
+                    birthplace: None,
+                    movies: vec![],
+                    shows: vec![],
+                    known_for: vec![],
+                },
+                source_server: source.clone(),
+                loading: true,
+                error: None,
+            },
+        );
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let response = tk
+                .spawn(async move { engine.get_person_detail(source, person).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile {
+                    return;
+                }
+                if let Some(view) = app.person_views.get_mut(&key) {
+                    view.loading = false;
+                    match response {
+                        Ok(Ok(detail)) => view.detail = detail,
+                        Ok(Err(e)) => view.error = Some(e.to_string()),
+                        Err(e) => view.error = Some(e.to_string()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_catalog(&mut self, mut item: cinlum_core::CatalogItem, cx: &mut Context<Self>) {
+        if item.source == cinlum_core::CatalogSource::PlexDiscover && self.secondary.explore_loaded
+        {
+            item.in_watchlist = self
+                .secondary
+                .explore_rows
+                .iter()
+                .filter(|r| r.id == "plex-watchlist")
+                .any(|r| r.items.iter().any(|entry| entry.id == item.id));
+        }
+        let key = format!("{:?}:{:?}:{}", item.source, item.media_type, item.id);
+        if let Some(view) = self
+            .catalog_views
+            .get_mut(&key)
+            .filter(|v| !v.watchlist_busy)
+        {
+            view.detail.item.in_watchlist = item.in_watchlist;
+        }
+        self.navigate(Destination::CatalogDetail { key: key.clone() }, cx);
+        if self.open_local_catalog(&key, cx) {
+            return;
+        }
+        if self
+            .catalog_views
+            .get(&key)
+            .is_some_and(|view| view.loading)
+        {
+            return;
+        }
+        self.catalog_views.insert(
+            key.clone(),
+            crate::state::CatalogViewState {
+                detail: cinlum_core::CatalogDetail {
+                    metadata_error: None,
+                    item: item.clone(),
+                    genres: vec![],
+                    cast: vec![],
+                    seasons: vec![],
+                    recommendations: vec![],
+                    local_items: vec![],
+                },
+                loading: true,
+                error: None,
+                watchlist_busy: false,
+            },
+        );
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let response = tk
+                .spawn(async move { engine.get_catalog_detail(item).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile {
+                    return;
+                }
+                if let Some(view) = app.catalog_views.get_mut(&key) {
+                    view.loading = false;
+                    match response {
+                        Ok(Ok(mut detail)) => {
+                            detail.item.in_watchlist = view.detail.item.in_watchlist;
+                            view.error = detail.metadata_error.clone();
+                            view.detail = detail;
+                        }
+                        Ok(Err(e)) => view.error = Some(e.to_string()),
+                        Err(e) => view.error = Some(e.to_string()),
+                    }
+                }
+                if app.selection == (Destination::CatalogDetail { key: key.clone() }) {
+                    app.open_local_catalog(&key, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_local_catalog(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let item = self
+            .catalog_views
+            .get(key)
+            .and_then(|view| {
+                view.detail.local_items.iter().max_by_key(|item| {
+                    std::iter::once(item.badges.resolution.as_deref())
+                        .chain(
+                            item.alternate_copies
+                                .iter()
+                                .map(|c| c.resolution.as_deref()),
+                        )
+                        .map(cinlum_core::services::versions::resolution_rank)
+                        .max()
+                        .unwrap_or(0)
+                })
+            })
+            .cloned();
+        let Some(item) = item else {
+            return false;
+        };
+        self.open_detail_with_history(
+            item.server_id,
+            item.id,
+            crate::state::HistoryMode::Preserve,
+            Some(key.to_string()),
+            cx,
+        );
+        true
+    }
+
+    pub fn toggle_catalog_watchlist(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(view) = self.catalog_views.get_mut(&key) else {
+            return;
+        };
+        if view.watchlist_busy {
+            return;
+        }
+        view.watchlist_busy = true;
+        let add = !view.detail.item.in_watchlist;
+        let id = view.detail.item.id.clone();
+        let mut item = view.detail.item.clone();
+        cx.notify();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let response = tk
+                .spawn(async move { engine.toggle_watchlist(id, add).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile {
+                    return;
+                }
+                if let Some(view) = app.catalog_views.get_mut(&key) {
+                    view.watchlist_busy = false;
+                }
+                match response {
+                    Ok(Ok(())) => {
+                        item.in_watchlist = add;
+                        for view in app.catalog_views.values_mut().filter(|v| {
+                            v.detail.item.id == item.id && v.detail.item.source == item.source
+                        }) {
+                            view.detail.item.in_watchlist = add;
+                        }
+                        if let Some(row) = app
+                            .secondary
+                            .explore_rows
+                            .iter_mut()
+                            .find(|r| r.id == "plex-watchlist")
+                        {
+                            row.items.retain(|i| i.id != item.id);
+                            if add {
+                                row.items.push(item);
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => app.error_banner = Some(e.to_string()),
+                    Err(e) => app.error_banner = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_playlists(&mut self, cx: &mut Context<Self>) {
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk.spawn(async move { engine.get_playlists().await }).await;
+            let _ = weak.update(cx, |app, cx| {
+                if let Ok(Ok(pl)) = res {
+                    app.secondary.playlists = pl;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_explore(&mut self, cx: &mut Context<Self>) {
+        if self.secondary.explore_loading {
+            return;
+        }
+        self.secondary.explore_loading = true;
+        self.secondary.explore_error = None;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let response = tk
+                .spawn(async move { engine.get_explore_rows().await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.active_profile.as_ref().map(|p| p.id.clone()) != profile {
+                    return;
+                }
+                app.secondary.explore_loading = false;
+                app.secondary.explore_loaded = true;
+                match response {
+                    Ok(Ok(rows)) => {
+                        let ids: HashSet<_> = rows
+                            .iter()
+                            .filter(|r| r.id == "plex-watchlist")
+                            .flat_map(|r| r.items.iter().map(|i| i.id.clone()))
+                            .collect();
+                        for view in app.catalog_views.values_mut().filter(|v| {
+                            v.detail.item.source == cinlum_core::CatalogSource::PlexDiscover
+                                && !v.watchlist_busy
+                        }) {
+                            view.detail.item.in_watchlist = ids.contains(&view.detail.item.id);
+                        }
+                        app.secondary.explore_rows = rows;
+                    }
+                    Ok(Err(e)) => app.secondary.explore_error = Some(e.to_string()),
+                    Err(e) => app.secondary.explore_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn search_explore_catalog(&mut self, cx: &mut Context<Self>) {
+        let query = self.secondary.search_query.clone();
+        if query.is_empty() || self.secondary.catalog_search_loading {
+            return;
+        }
+        let generation = self.search_generation;
+        self.secondary.catalog_search_loading = true;
+        self.secondary.catalog_search_error = None;
+        cx.notify();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let response = tk
+                .spawn(async move { engine.search_catalog(query).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.search_generation != generation {
+                    return;
+                }
+                app.secondary.catalog_search_loading = false;
+                match response {
+                    Ok(Ok(items)) => app.secondary.catalog_search = items,
+                    Ok(Err(e)) => app.secondary.catalog_search_error = Some(e.to_string()),
+                    Err(e) => app.secondary.catalog_search_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_seerr(
+        &mut self,
+        payload: SeerrRequestPayload,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.secondary.catalog_request_busy {
+            return;
+        }
+        self.secondary.catalog_request_busy = true;
+        cx.notify();
+        let media_id = payload.tmdb_id.to_string();
+        let media_type = payload.media_type;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.request_on_seerr(payload).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                app.secondary.catalog_request_busy = false;
+                if matches!(&res, Ok(Ok(()))) {
+                    for view in app.catalog_views.values_mut() {
+                        if view.detail.item.external_ids.tmdb.as_deref() == Some(&media_id)
+                            && view.detail.item.media_type == media_type
+                        {
+                            view.detail.item.seerr_status = Some("Pending".into());
+                        }
+                    }
+                }
+                match res {
+                    Ok(Ok(())) => app.toast = Some(format!("Requested \"{title}\" on Seerr")),
+                    Ok(Err(e)) => app.error_banner = Some(e.to_string()),
+                    Err(e) => app.error_banner = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_live_tv(&mut self, cx: &mut Context<Self>) {
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    let ch = engine.get_live_tv_channels().await.unwrap_or_default();
+                    let dvr = engine.get_dvr_recordings().await.unwrap_or_default();
+                    (ch, dvr)
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if let Ok((ch, dvr)) = res {
+                    app.secondary.live_channels = ch;
+                    app.secondary.dvr_recordings = dvr;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_downloads(&mut self, cx: &mut Context<Self>) {
+        self.secondary.downloads = self.engine.list_downloads().unwrap_or_default();
+        self.secondary.sync_rules = self.engine.list_sync_rules().unwrap_or_default();
+        cx.notify();
+    }
+
+    pub fn enqueue_download_version(
+        &mut self,
+        item: MediaItem,
+        version_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = item.title.clone();
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.enqueue_download_version(item, version_id).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(_)) => {
+                        app.toast = Some(format!("Queued download: {title}"));
+                        app.load_downloads(cx);
+                    }
+                    Ok(Err(e)) => app.error_banner = Some(e.to_string()),
+                    Err(e) => app.error_banner = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn delete_download(&mut self, id: String, cx: &mut Context<Self>) {
+        let _ = self.engine.delete_download(id);
+        self.load_downloads(cx);
+    }
+
+    // ---- Watch Together ----
+
+    pub fn sync_wt_state(&mut self, cx: &mut Context<Self>) {
+        self.secondary.wt_state = self.engine.wt_state();
+        self.secondary.wt_recent = self.engine.wt_list_recent_rooms().unwrap_or_default();
+        cx.notify();
+    }
+
+    fn poll_watch_together(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secondary.wt_state = self.engine.wt_state();
+        let events = self.engine.wt_drain_events();
+        if events.iter().any(|e| e.kind == "media_changed") {
+            // setMedia advances the relay epoch. The host's initial ready report
+            // can still carry the previous epoch, so acknowledge the new one.
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|room| room.is_host)
+                && self
+                    .active_video
+                    .as_ref()
+                    .is_some_and(|video| video.player.is_some())
+            {
+                self.engine
+                    .wt_report_status("ready".into(), Some("matched".into()));
+            }
+            if let Some(room) = self
+                .secondary
+                .wt_state
+                .clone()
+                .filter(|r| !r.is_host && r.current_title.is_some())
+            {
+                let same = self.active_video.as_ref().is_some_and(|v| {
+                    room.cinlum_server_id.as_deref() == Some(&v.item.server_id)
+                        && room.cinlum_item_id.as_deref() == Some(&v.item.id)
+                });
+                if !same {
+                    self.open_wt_room_media(room, window, cx);
+                }
+            }
+        }
+        // Follow the current timeline, including actionless barrier releases and
+        // elapsed time during a late join. Action messages alone leave a client
+        // permanently behind when opening the player takes a few seconds.
+        if let (Some(room), Some(video)) = (&self.secondary.wt_state, &mut self.active_video)
+            && room.is_connected
+            && room.current_title.is_some()
+            && !video.transitioning
+            && let Some(player) = &video.player
+        {
+            let target = (room.position_ms + room.local_offset_ms).max(0);
+            let drift = (target - video.current_time_ms).abs();
+            if drift > 1500 || (!room.is_playing && drift > 200) {
+                player.command(&[
+                    "seek",
+                    &format!("{:.3}", target as f64 / 1000.0),
+                    "absolute+exact",
+                ]);
+            }
+            if video.speed != room.playback_rate {
+                video.speed = room.playback_rate;
+                player.set_double("speed", room.playback_rate);
+            }
+            if video.is_playing != room.is_playing {
+                video.is_playing = room.is_playing;
+                player.set_flag("pause", !room.is_playing);
+            }
+        }
+        if !events.is_empty() {
+            cx.notify();
+        }
+    }
+
+    pub fn wt_create_room(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .wt_display_name_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let display = if name.is_empty() { "Host".into() } else { name };
+        let allow_all = self.wt_allow_everyone;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.wt_create_room(display, allow_all).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(room)) => app.secondary.wt_state = Some(room),
+                    Ok(Err(e)) => app.error_banner = Some(e.to_string()),
+                    Err(e) => app.error_banner = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn wt_join_room(
+        &mut self,
+        code_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code = code_override
+            .unwrap_or_else(|| self.wt_room_code_input.read(cx).text().trim().to_string());
+        if code.is_empty() {
+            return;
+        }
+        let name = self
+            .wt_display_name_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let display = if name.is_empty() {
+            "Guest".into()
+        } else {
+            name
+        };
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.wt_join_room(code, display, false).await })
+                .await;
+            let _ = weak.update_in(cx, |app, window, cx| {
+                match res {
+                    Ok(Ok(room)) => {
+                        app.secondary.wt_state = Some(room.clone());
+                        if room.current_title.is_some() {
+                            app.open_wt_room_media(room, window, cx);
+                        }
+                    }
+                    Ok(Err(e)) => app.error_banner = Some(e.to_string()),
+                    Err(e) => app.error_banner = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_wt_room_media(
+        &mut self,
+        room: WatchTogetherRoomState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(sid), Some(iid)) = (room.cinlum_server_id.clone(), room.cinlum_item_id.clone())
+            && self.servers.iter().any(|s| s.id == sid)
+        {
+            self.play_by_id(
+                sid,
+                iid,
+                room.current_title.unwrap_or_else(|| "Room Media".into()),
+                window,
+                cx,
+            );
+            return;
+        }
+        if let Some(q) = room.current_title.clone() {
+            let engine = Arc::clone(&self.engine);
+            let tk = self.tokio.clone();
+            cx.spawn_in(window, async move |weak, cx| {
+                let res = tk
+                    .spawn(async move { engine.search_all_servers(q).await })
+                    .await;
+                let _ = weak.update_in(cx, |app, window, cx| {
+                    let current = app.engine.wt_state();
+                    if !current.as_ref().is_some_and(|r| {
+                        r.room_code == room.room_code
+                            && r.current_title == room.current_title
+                            && r.cinlum_item_id == room.cinlum_item_id
+                    }) {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(results)) => {
+                            if let Some(item) = crate::state::matching_room_item(&room, &results) {
+                                app.play_item(item, None, window, cx);
+                            } else {
+                                app.engine
+                                    .wt_report_status("idle".into(), Some("unmatched".into()));
+                                app.error_banner = Some(
+                                    "Room media could not be matched uniquely in your libraries."
+                                        .into(),
+                                );
+                            }
+                        }
+                        Ok(Err(error)) => app.error_banner = Some(error.to_string()),
+                        Err(error) => app.error_banner = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    // ---- Plex Server Admin ----
+
+    pub fn can_manage_server(&self, id: &str) -> bool {
+        self.servers
+            .iter()
+            .any(|s| s.id == id && s.server_type == ServerType::Plex && s.is_owned)
+    }
+
+    pub fn load_admin_dashboard(&mut self, silent: bool, cx: &mut Context<Self>) {
+        let Destination::ServerControls { server_id } = &self.selection else {
+            return;
+        };
+        if !self.can_manage_server(server_id) || (silent && self.secondary.admin_loading) {
+            return;
+        }
+        let target = self.selection.clone();
+        let srv_id = server_id.clone();
+
+        if !silent {
+            self.secondary.admin_loading = true;
+            self.secondary.admin_error = None;
+            cx.notify();
+        }
+
+        let profile_id = self.active_profile.as_ref().map(|p| p.id.clone());
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.admin_get_dashboard(srv_id).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile_id
+                {
+                    return;
+                }
+                app.secondary.admin_loading = false;
+                match res {
+                    Ok(Ok(snap)) => {
+                        app.secondary.admin_snapshot = Some(snap);
+                        app.secondary.admin_error = None;
+                    }
+                    Ok(Err(e)) => {
+                        if !silent {
+                            app.secondary.admin_error = Some(e.to_string());
+                        }
+                    }
+                    Err(e) => {
+                        if !silent {
+                            app.secondary.admin_error = Some(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_terminate_session(
+        &mut self,
+        server_id: String,
+        session_id: String,
+        user_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let reason = self
+            .admin_terminate_reason_input
+            .read(cx)
+            .text()
+            .to_string();
+        self.modal = None;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    engine
+                        .admin_terminate_session(server_id, session_id, reason)
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        app.secondary.admin_status =
+                            Some(format!("Stopped stream for {user_name}."));
+                        app.load_admin_dashboard(false, cx);
+                    }
+                    Ok(Err(e)) => app.secondary.admin_error = Some(e.to_string()),
+                    Err(e) => app.secondary.admin_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_update_user_access(
+        &mut self,
+        server_id: String,
+        update: AdminUserAccessUpdate,
+        user_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = None;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.admin_update_user_access(server_id, update).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        app.secondary.admin_status =
+                            Some(format!("Updated library access for {user_name}."));
+                        app.load_admin_dashboard(false, cx);
+                    }
+                    Ok(Err(e)) => app.secondary.admin_error = Some(e.to_string()),
+                    Err(e) => app.secondary.admin_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_create_managed_user(
+        &mut self,
+        server_id: String,
+        name: String,
+        section_ids: Vec<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile_loading {
+            return;
+        }
+        self.profile_loading = true;
+        self.profile_error = None;
+        let pin = self.admin_pin_input.read(cx).text().to_string();
+        let pin = if pin.is_empty() { None } else { Some(pin) };
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let name_c = name.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    engine
+                        .admin_create_managed_user_with_pin(server_id, name, section_ids, pin)
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                app.profile_loading = false;
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        app.modal = None;
+                        app.admin_pin_input.update(cx, |i, cx| i.set_value("", cx));
+                        app.secondary.admin_status =
+                            Some(format!("Created managed profile \"{name_c}\"."));
+                        app.load_admin_dashboard(false, cx);
+                    }
+                    Ok(Err(e)) => app.profile_error = Some(e.to_string()),
+                    Err(e) => app.profile_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_save_profile_pin(
+        &mut self,
+        server_id: String,
+        profile_uuid: String,
+        remove: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile_loading {
+            return;
+        }
+        let pin = self.admin_pin_input.read(cx).text().to_string();
+        if !remove && (pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit())) {
+            self.profile_error = Some("A Plex PIN must contain exactly four digits.".into());
+            cx.notify();
+            return;
+        }
+        let current = self.admin_current_pin_input.read(cx).text().to_string();
+        let current = if current.is_empty() {
+            None
+        } else {
+            Some(current)
+        };
+        let new_pin = if remove { None } else { Some(pin) };
+        self.profile_loading = true;
+        self.profile_error = None;
+        let engine = Arc::clone(&self.engine);
+        let runtime = self.tokio.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let result = runtime
+                .spawn(async move {
+                    engine
+                        .admin_set_profile_pin(server_id, profile_uuid, new_pin, current)
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                app.profile_loading = false;
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                app.admin_pin_input.update(cx, |i, cx| i.set_value("", cx));
+                app.admin_current_pin_input
+                    .update(cx, |i, cx| i.set_value("", cx));
+                match result {
+                    Ok(Ok(())) => {
+                        app.modal = None;
+                        app.secondary.admin_status = Some("Plex PIN updated.".into());
+                        app.load_admin_dashboard(false, cx);
+                    }
+                    Ok(Err(error)) => app.profile_error = Some(error.to_string()),
+                    Err(error) => app.profile_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn admin_delete_managed_user(
+        &mut self,
+        server_id: String,
+        user_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = None;
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.admin_delete_managed_user(server_id, user_id).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        app.secondary.admin_status =
+                            Some(format!("Deleted managed profile \"{name}\"."));
+                        app.load_admin_dashboard(false, cx);
+                    }
+                    Ok(Err(e)) => app.secondary.admin_error = Some(e.to_string()),
+                    Err(e) => app.secondary.admin_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_scan_library(
+        &mut self,
+        server_id: String,
+        library_id: String,
+        force: bool,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    engine
+                        .admin_scan_library(server_id, library_id, force)
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        app.secondary.admin_status = Some(if force {
+                            format!("Refreshing metadata for {title}...")
+                        } else {
+                            format!("Scanning {title}...")
+                        });
+                    }
+                    Ok(Err(e)) => app.secondary.admin_error = Some(e.to_string()),
+                    Err(e) => app.secondary.admin_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_empty_trash(
+        &mut self,
+        server_id: String,
+        library_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.admin_empty_trash(server_id, library_id).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        app.secondary.admin_status = Some(format!("Emptied trash for {title}."))
+                    }
+                    Ok(Err(e)) => app.secondary.admin_error = Some(e.to_string()),
+                    Err(e) => app.secondary.admin_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn admin_run_maintenance(
+        &mut self,
+        server_id: String,
+        action: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.secondary.admin_busy_action = Some(action.clone());
+        self.secondary.admin_error = None;
+        cx.notify();
+
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        let act_c = action.clone();
+        let target = self.selection.clone();
+        let profile = self.active_profile.as_ref().map(|p| p.id.clone());
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move { engine.admin_run_maintenance(server_id, action).await })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                if app.selection != target
+                    || app.active_profile.as_ref().map(|p| p.id.clone()) != profile
+                {
+                    return;
+                }
+                app.secondary.admin_busy_action = None;
+                match res {
+                    Ok(Ok(())) => {
+                        app.secondary.admin_status = Some(if act_c == "optimize" {
+                            "Database optimization started in background.".into()
+                        } else {
+                            "Bundle cleanup started in background.".into()
+                        });
+                    }
+                    Ok(Err(e)) => app.secondary.admin_error = Some(e.to_string()),
+                    Err(e) => app.secondary.admin_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Auth, Servers, Profiles & Settings ----
+
+    pub fn source_name(&self, server: &ServerConnection) -> String {
+        match self
+            .plex_accounts
+            .iter()
+            .find(|a| a.server_ids.contains(&server.id))
+        {
+            Some(account) => format!(
+                "{} · {} / {}",
+                server.name, account.account_name, account.member_name
+            ),
+            None => server.name.clone(),
+        }
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.plex_task = None;
+        self.plex_auth = PlexAuthFlow::default();
+        self.server_pass_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.profile_pin_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.profile_name_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.profile_target = None;
+        self.modal = None;
+        cx.notify();
+    }
+
+    pub fn open_add_server(&mut self, cx: &mut Context<Self>) {
+        self.close_modal(cx);
+        self.modal = Some(ActiveModal::AddServer);
+    }
+
+    pub fn start_plex_oauth(&mut self, owner: Option<String>, cx: &mut Context<Self>) {
+        if self.plex_auth.is_polling {
+            return;
+        }
+        self.open_add_server(cx);
+        self.connect_kind = ServerConnectKind::Plex;
+        self.plex_auth.is_polling = true;
+        self.plex_auth.status = Some(
+            if owner.is_some() {
+                "Loading Plex profiles…"
+            } else {
+                "Opening Plex sign-in…"
+            }
+            .into(),
+        );
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        // Dropping this task on Close or a provider change discards pending authorization.
+        self.plex_task = Some(cx.spawn(async move |weak, cx| {
+            let result: Result<_, String> = async {
+                if let Some(owner) = owner {
+                    return tk
+                        .spawn(async move { engine.edit_plex_link(owner).await })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string());
+                }
+                let e = Arc::clone(&engine);
+                let pin = tk
+                    .spawn(async move { e.plex_start_pin_auth().await })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let _ = weak.update(cx, |app, cx| {
+                    app.plex_auth.auth_url = Some(pin.auth_url.clone());
+                    app.plex_auth.status = Some("Complete sign-in in your browser…".into());
+                    cx.open_url(&pin.auth_url);
+                    cx.notify();
+                });
+                for _ in 0..90 {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let e = Arc::clone(&engine);
+                    let pin_id = pin.pin_id;
+                    if let Some(link) = tk
+                        .spawn(async move { e.poll_plex_link(pin_id).await })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(link);
+                    }
+                }
+                Err("Plex sign-in expired. Try again.".into())
+            }
+            .await;
+            let _ = weak.update(cx, |app, cx| {
+                app.plex_auth = PlexAuthFlow::default();
+                if !matches!(app.modal, Some(ActiveModal::AddServer)) {
+                    return;
+                }
+                match result {
+                    Ok(link) => {
+                        app.profile_error = None;
+                        app.modal = Some(ActiveModal::LinkPlexMember(
+                            crate::state::PendingPlexLink(link),
+                        ));
+                    }
+                    Err(error) => app.plex_auth.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn connect_jellyfin_or_emby(&mut self, cx: &mut Context<Self>) {
+        let url = self.server_url_input.read(cx).text().trim().to_string();
+        let user = self.server_user_input.read(cx).text().trim().to_string();
+        let pass = self.server_pass_input.read(cx).text().to_string();
+        let srv_type = if self.connect_kind == ServerConnectKind::Jellyfin {
+            ServerType::Jellyfin
+        } else {
+            ServerType::Emby
+        };
+        let engine = Arc::clone(&self.engine);
+        let tk = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tk
+                .spawn(async move {
+                    engine
+                        .connect_jellyfin_or_emby(url, user, pass, srv_type)
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                match res {
+                    Ok(Ok(srv)) => {
+                        app.modal = None;
+                        app.toast = Some(format!("Connected {}", srv.name));
+                        app.server_pass_input
+                            .update(cx, |input, cx| input.set_value("", cx));
+                        app.reset_profile_state(cx);
+                    }
+                    Ok(Err(e)) => app.plex_auth.error = Some(e.to_string()),
+                    Err(e) => app.plex_auth.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn remove_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let _ = self.engine.remove_server(server_id.clone());
+        self.server_home_snapshots.remove(&server_id);
+        self.refresh_all(cx);
+        self.rebuild_aggregated_home();
+    }
+
+    fn reset_profile_state(&mut self, cx: &mut Context<Self>) {
+        self.server_home_snapshots.clear();
+        self.detail_cache.clear();
+        self.libraries.clear();
+        self.all_hubs.clear();
+        self.server_statuses.clear();
+        self.person_views.clear();
+        self.catalog_views.clear();
+        self.detail_copy_groups.clear();
+        self.nav_history.clear();
+        self.selection = Destination::Home;
+        self.row_scrolls.borrow_mut().clear();
+        self.search_task = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.library_generation = self.library_generation.wrapping_add(1);
+        if let Some(request) = self.library_load_abort.take() {
+            request.abort();
+        }
+        self.library_cache = Default::default();
+        self.library_cache_scope = None;
+        self.pending_library_snapshot = None;
+        self.library_snapshot = None;
+        self.library_artwork.cancel_queued();
+        self.library_artwork_target = None;
+        self.library_view = LibraryViewState::default();
+        self.detail_view = DetailViewState::default();
+        self.secondary = SecondaryData::default();
+        self.playback_restore = None;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        let previous_name = self
+            .active_profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        self.profiles = self.engine.list_profiles().unwrap_or_default();
+        self.active_profile = self.engine.active_profile().ok();
+        let display = self.wt_display_name_input.read(cx).text().to_string();
+        if display.trim().is_empty()
+            || display == previous_name
+            || display == "Default"
+            || display == "Viewer"
+        {
+            let name = self
+                .active_profile
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            self.wt_display_name_input
+                .update(cx, |input, cx| input.set_value(name, cx));
+        }
+        if self.active_profile.is_none() && !self.profiles.is_empty() {
+            self.modal = Some(ActiveModal::ProfileSwitcher);
+        }
+        self.refresh_all(cx);
+        self.settings_seerr_url_input.update(cx, |i, cx| {
+            i.set_value(self.settings.seerr_url.clone().unwrap_or_default(), cx)
+        });
+        self.settings_seerr_key_input.update(cx, |i, cx| {
+            i.set_value(self.settings.seerr_api_key.clone().unwrap_or_default(), cx)
+        });
+        self.settings_relay_input.update(cx, |i, cx| {
+            i.set_value(self.settings.watch_together_relay_url.clone(), cx)
+        });
+        self.secondary.downloads = self.engine.list_downloads().unwrap_or_default();
+        self.secondary.wt_recent = self.engine.wt_list_recent_rooms().unwrap_or_default();
+        self.hydrate_cached_home();
+    }
+
+    pub fn open_profile_chooser(&mut self, cx: &mut Context<Self>) {
+        self.close_modal(cx);
+        self.profile_error = None;
+        self.modal = Some(ActiveModal::ProfileSwitcher);
+        self.profiles = self.engine.list_profiles().unwrap_or_default();
+        cx.notify();
+    }
+
+    pub fn create_local_profile(&mut self, cx: &mut Context<Self>) {
+        if self.profile_loading || !matches!(self.modal, Some(ActiveModal::ProfileSwitcher)) {
+            return;
+        }
+        let name = self.profile_name_input.read(cx).text().to_string();
+        match self.engine.create_profile(name, None, None, None) {
+            Ok(profile) => {
+                self.profiles.push(profile.clone());
+                self.switch_profile(profile.id, None, cx);
+            }
+            Err(error) => {
+                self.profile_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn select_profile(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile_loading {
+            return;
+        }
+        let profile = match &self.modal {
+            Some(ActiveModal::LinkPlexMember(link)) => {
+                link.0.profiles().into_iter().find(|p| p.id == id)
+            }
+            Some(ActiveModal::ProfileSwitcher) => {
+                self.profiles.iter().find(|p| p.id == id).cloned()
+            }
+            _ => None,
+        };
+        let Some(profile) = profile else { return };
+        if profile.is_active {
+            self.modal = None;
+            cx.notify();
+            return;
+        }
+        self.profile_error = None;
+        self.profile_target = profile.is_pin_protected.then_some(profile.clone());
+        self.profile_pin_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        if profile.is_pin_protected {
+            window.focus(&self.profile_pin_input.read(cx).focus_handle(cx), cx);
+            cx.notify();
+        } else {
+            self.switch_profile(id, None, cx);
+        }
+    }
+
+    pub fn submit_profile_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.profile_target.as_ref() else {
+            return;
+        };
+        let pin = self.profile_pin_input.read(cx).text().to_string();
+        self.switch_profile(target.id.clone(), Some(pin), cx);
+    }
+
+    pub fn switch_profile(&mut self, id: String, pin: Option<String>, cx: &mut Context<Self>) {
+        if self.profile_loading {
+            return;
+        }
+        let pending = match &self.modal {
+            Some(ActiveModal::LinkPlexMember(link)) => Some(Arc::clone(&link.0)),
+            Some(ActiveModal::ProfileSwitcher) => None,
+            _ => return,
+        };
+        self.profile_loading = true;
+        self.profile_error = None;
+        let linking = pending.is_some();
+        if !linking {
+            self.stop_profile_playback(cx);
+        }
+        let engine = Arc::clone(&self.engine);
+        let runtime = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = runtime
+                .spawn(async move {
+                    if let Some(link) = pending {
+                        engine.select_plex_member(link, id, pin).await
+                    } else {
+                        engine
+                            .switch_profile_authenticated(id, pin)
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |app, cx| {
+                app.profile_loading = false;
+                app.profile_pin_input
+                    .update(cx, |input, cx| input.set_value("", cx));
+                match result {
+                    Ok(Ok(())) => {
+                        if linking {
+                            app.stop_profile_playback(cx);
+                        }
+                        app.close_modal(cx);
+                        app.reset_profile_state(cx);
+                        app.refresh_profile_avatars(cx);
+                    }
+                    Ok(Err(error)) => app.profile_error = Some(error.to_string()),
+                    Err(error) => app.profile_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn stop_profile_playback(&mut self, cx: &mut Context<Self>) {
+        self.stop_audio(cx);
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        self.video_return_from_pip(cx);
+        self.mini_player = None;
+        if let Some(video) = self.active_video.take() {
+            let profile_id = self
+                .active_profile
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            if video.duration_ms > 0 {
+                let engine = Arc::clone(&self.engine);
+                let sid = video.item.server_id.clone();
+                let iid = video.item.id.clone();
+                let position = video.current_time_ms;
+                let duration = video.duration_ms;
+                self.tokio.spawn(async move {
+                    let _ = engine
+                        .report_progress_for_profile(
+                            profile_id,
+                            sid,
+                            iid,
+                            position,
+                            duration,
+                            "stopped".into(),
+                        )
+                        .await;
+                });
+            }
+            if let Some(frame) = video.current_frame {
+                let handle = self.main_window;
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.drop_image(frame));
+                });
+            }
+            if let Some(player) = &video.player {
+                player.stop_immediately();
+            }
+            drop(video.player);
+            self.engine.clear_discord_presence();
+            if self
+                .secondary
+                .wt_state
+                .as_ref()
+                .is_some_and(|room| room.is_connected)
+            {
+                self.engine.wt_report_status("idle".into(), None);
+            }
+        }
+    }
+
+    pub fn avatar_for_url(
+        &self,
+        identity: &str,
+        url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let cached = self.images.avatar(identity);
+        if cached.is_none()
+            && let Some(url) = url
+        {
+            self.refresh_avatar(identity, url, false, cx);
+        }
+        cached
+    }
+
+    fn refresh_avatar(&self, identity: &str, url: &str, force: bool, cx: &mut Context<Self>) {
+        if !self.images.claim_avatar(identity, force) {
+            return;
+        }
+        let images = Arc::clone(&self.images);
+        let runtime = self.tokio.clone();
+        let identity = identity.to_string();
+        let url = url.to_string();
+        cx.spawn(async move |weak, cx| {
+            let cache = Arc::clone(&images);
+            let key = identity.clone();
+            let _ = runtime
+                .spawn(async move { cache.load_cached_avatar(&key).await })
+                .await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+            let _ = runtime
+                .spawn(async move { images.refresh_avatar(&identity, &url).await })
+                .await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn refresh_profile_avatars(&self, cx: &mut Context<Self>) {
+        for profile in &self.profiles {
+            if let Some(url) = &profile.avatar_url {
+                self.refresh_avatar(
+                    &format!(
+                        "plex-profile:{}",
+                        profile.plex_home_uuid.as_deref().unwrap_or(&profile.id)
+                    ),
+                    url,
+                    true,
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        let _ = self.engine.save_settings(self.settings.clone());
+        cx.notify();
+    }
+
+    pub fn save_service_settings(&mut self, cx: &mut Context<Self>) {
+        let seerr_url = self
+            .settings_seerr_url_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let seerr_key = self
+            .settings_seerr_key_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let relay = self.settings_relay_input.read(cx).text().trim().to_string();
+        self.settings.seerr_url = if seerr_url.is_empty() {
+            None
+        } else {
+            Some(seerr_url)
+        };
+        self.settings.seerr_api_key = if seerr_key.is_empty() {
+            None
+        } else {
+            Some(seerr_key)
+        };
+        self.settings.watch_together_relay_url = relay;
+        self.persist_settings(cx);
+        self.toast = Some("Saved service settings".into());
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar_hidden(&mut self, key: &str, cx: &mut Context<Self>) {
+        let legacy_key = key
+            .strip_prefix("lib::")
+            .or_else(|| key.strip_prefix("nav::"));
+        if self
+            .settings
+            .hidden_sidebar_items
+            .iter()
+            .any(|x| x == key || Some(x.as_str()) == legacy_key)
+        {
+            self.settings
+                .hidden_sidebar_items
+                .retain(|x| x != key && Some(x.as_str()) != legacy_key);
+        } else {
+            self.settings.hidden_sidebar_items.push(key.to_string());
+        }
+        self.persist_settings(cx);
+    }
+
+    pub fn move_sidebar_library(&mut self, order_key: &str, delta: isize, cx: &mut Context<Self>) {
+        let mut keys: Vec<String> = ordered_libraries(&self.libraries, &self.settings)
+            .into_iter()
+            .map(|l| format!("{}::{}", l.server_id, l.id))
+            .collect();
+        if let Some(idx) = keys.iter().position(|k| k == order_key) {
+            let target =
+                (idx as isize + delta).clamp(0, keys.len().saturating_sub(1) as isize) as usize;
+            keys.swap(idx, target);
+            self.settings.sidebar_library_order = keys;
+            self.persist_settings(cx);
+        }
+    }
+
+    pub fn toggle_home_section_hidden(&mut self, sec_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .settings
+            .hidden_home_sections
+            .iter()
+            .position(|x| x == sec_id)
+        {
+            self.settings.hidden_home_sections.remove(pos);
+        } else {
+            self.settings.hidden_home_sections.push(sec_id.to_string());
+        }
+        self.persist_settings(cx);
+    }
+
+    pub fn move_home_section(&mut self, sec_id: &str, delta: isize, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = ordered_home_hubs(&self.all_hubs, &self.settings)
+            .into_iter()
+            .map(|h| crate::state::home_section_id(&h))
+            .collect();
+        if let Some(idx) = ids.iter().position(|k| k == sec_id) {
+            let target =
+                (idx as isize + delta).clamp(0, ids.len().saturating_sub(1) as isize) as usize;
+            ids.swap(idx, target);
+            self.settings.home_section_order = ids;
+            self.persist_settings(cx);
+        }
+    }
+
+    pub(crate) fn handle_deep_link(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(url) = reqwest::Url::parse(raw) {
+            let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+            let target =
+                match url.host_str().unwrap_or_default() {
+                    "home" => Some(Destination::Home),
+                    "discover" => {
+                        self.search_input
+                            .update(cx, |input, cx| input.set_value("", cx));
+                        self.schedule_search(String::new(), false, cx);
+                        Some(Destination::Search)
+                    }
+                    "settings" => {
+                        self.settings_tab = match query.get("tab").map(String::as_str) {
+                            Some("servers") => SettingsTab::Servers,
+                            Some("layout") => SettingsTab::Layout,
+                            Some("playback") => SettingsTab::Playback,
+                            _ => SettingsTab::General,
+                        };
+                        Some(Destination::Settings)
+                    }
+                    "library" => query.get("server").zip(query.get("id")).map(|(s, i)| {
+                        Destination::Library {
+                            server_id: s.clone(),
+                            library_id: i.clone(),
+                        }
+                    }),
+                    "detail" => {
+                        if let Some((s, i)) = query.get("server").zip(query.get("id")) {
+                            self.open_detail(s.clone(), i.clone(), cx);
+                            return;
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+            if let Some(target) = target {
+                self.navigate(target, cx);
+                return;
+            }
+        }
+        if raw.starts_with("cinlum://admin") {
+            self.close_video_player(window, cx);
+            self.settings_tab = SettingsTab::Servers;
+            self.navigate(Destination::Settings, cx);
+            return;
+        }
+        if raw.starts_with("cinlum://stop") {
+            self.close_video_player(window, cx);
+            self.stop_audio(cx);
+            return;
+        }
+        if let Ok(action) = self.engine.parse_deep_link(raw.to_string()) {
+            match action {
+                DeepLinkAction::PlayItem {
+                    server_id,
+                    item_id,
+                    profile,
+                } => {
+                    if let Some(profile) = profile
+                        && !self.active_profile.as_ref().is_some_and(|p| {
+                            p.id == profile || p.name.eq_ignore_ascii_case(&profile)
+                        })
+                    {
+                        self.open_profile_chooser(cx);
+                        self.profile_error = Some(
+                            "Unlock the requested Cinlum profile before opening its media.".into(),
+                        );
+                        return;
+                    }
+                    self.play_by_id(server_id, item_id, "Deep Link Media".into(), window, cx);
+                }
+                DeepLinkAction::Open { profile } => {
+                    if let Some(profile) = profile
+                        && !self.active_profile.as_ref().is_some_and(|p| {
+                            p.id == profile || p.name.eq_ignore_ascii_case(&profile)
+                        })
+                    {
+                        self.open_profile_chooser(cx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        if ks.key == "escape" && self.detail_view.version_menu_open {
+            self.detail_view.version_menu_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.active_video.is_some()
+            && (self.mini_player.is_none() || self.mini_player_focus.is_focused(window))
+        {
+            if self
+                .subtitle_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                || self
+                    .subtitle_language_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                if ks.key == "escape" {
+                    window.focus(&self.focus_handle, cx);
+                    self.close_player_menus(cx);
+                }
+                return;
+            }
+            if ks.key == "escape" {
+                if self.active_video.as_ref().is_some_and(|v| {
+                    v.panel.is_some()
+                        || v.show_audio_menu
+                        || v.show_sub_menu
+                        || v.show_chapters_menu
+                }) {
+                    self.close_player_menus(cx);
+                } else if self
+                    .active_video
+                    .as_ref()
+                    .is_some_and(|v| !v.show_controls && v.active_skip.is_some())
+                {
+                    self.video_cancel_auto_skip(true, cx);
+                } else if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                } else {
+                    self.close_video_player(window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            let action = self
+                .settings
+                .hotkeys
+                .iter()
+                .filter(|binding| binding.action != "file_info")
+                .find(|binding| {
+                    let expected = binding.key.to_lowercase();
+                    let key_matches =
+                        expected == ks.key.to_lowercase() || (expected == "=" && ks.key == "+");
+                    let has = |labels: &[&str]| {
+                        binding
+                            .modifiers
+                            .iter()
+                            .any(|m| labels.contains(&m.to_lowercase().as_str()))
+                    };
+                    key_matches
+                        && has(&["shift"]) == ks.modifiers.shift
+                        && has(&["alt", "option"]) == ks.modifiers.alt
+                        && has(&["ctrl", "control"]) == ks.modifiers.control
+                        && has(&["cmd", "command", "meta", "super"]) == ks.modifiers.platform
+                })
+                .map(|b| b.action.clone());
+            if let Some(action) = action {
+                self.run_player_action(&action, window, cx);
+                cx.stop_propagation();
+            } else {
+                match (ks.key.as_str(), ks.modifiers.shift) {
+                    ("left", true) => self.video_step_chapter(-1, cx),
+                    ("right", true) => self.video_step_chapter(1, cx),
+                    ("n", false) => self.video_step_episode(1, window, cx),
+                    ("b", false) => self.video_step_episode(-1, window, cx),
+                    ("s", true) => self.video_screenshot(cx),
+                    ("+", _) => {
+                        let zoom = self.active_video.as_ref().map(|v| v.zoom).unwrap_or(1.0);
+                        self.video_set_zoom(zoom + 0.1, cx);
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if ks.key == "escape" && self.modal.is_some() {
+            self.close_modal(cx);
+            return;
+        }
+
+        if ks.modifiers.platform || ks.modifiers.control {
+            match ks.key.as_str() {
+                "1" => self.navigate(Destination::Home, cx),
+                "2" => self.navigate(Destination::Discover, cx),
+                "3" => self.navigate(Destination::Explore, cx),
+                "f" => self.navigate(Destination::Search, cx),
+                "4" => self.navigate(Destination::LiveTv, cx),
+                "5" => self.navigate(Destination::Downloads, cx),
+                "6" => self.navigate(Destination::WatchTogether, cx),
+                "," => self.navigate(Destination::Settings, cx),
+                _ => {}
+            }
+        }
+    }
+
+    // ---- Solid Sidebar (Discord Phoenix inspired) ----
+
+    fn render_sidebar(&self, p: Palette, top_inset: f32, cx: &mut Context<Self>) -> AnyElement {
+        let libs = visible_sidebar_libraries(&self.libraries, &self.settings);
+
+        let nav_row = |id: String,
+                       label: String,
+                       icon_path: &'static str,
+                       dest: Destination,
+                       cx: &mut Context<Self>| {
+            let active = self.selection == dest;
+            let icon_col = if active {
+                crate::theme::accent_ink(p)
+            } else {
+                p.text_subtle
+            };
+            div()
+                .id(SharedString::from(id))
+                .relative()
+                .w_full()
+                .h(px(38.0))
+                .flex_none()
+                .px(px(11.0))
+                .rounded(px(9.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .bg(if active {
+                    p.accent_soft()
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| if active { s } else { s.bg(p.surface_hover) })
+                .text_size(px(14.0))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active { p.text } else { p.text_muted })
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(7.0))
+                            .bottom(px(7.0))
+                            .w(px(3.0))
+                            .rounded_full()
+                            .bg(p.accent),
+                    )
+                })
+                .child(views::icon_svg(icon_path, 16.0, icon_col))
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(label)),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| app.navigate(dest.clone(), cx)))
+        };
+
+        let mut list = div()
+            .id("sidebar-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for shortcut in MAIN_SIDEBAR_SHORTCUTS {
+            if is_sidebar_item_visible(shortcut.key, &self.settings) {
+                list = list.child(nav_row(
+                    shortcut.key.into(),
+                    shortcut.title.into(),
+                    shortcut.icon,
+                    shortcut.destination.clone(),
+                    cx,
+                ));
+            }
+        }
+        let show_playlists = !self.servers.is_empty()
+            && is_sidebar_item_visible(PLAYLISTS_SIDEBAR_SHORTCUT.key, &self.settings);
+
+        if !libs.is_empty() || show_playlists {
+            list = list.child(
+                div()
+                    .px(px(11.0))
+                    .pt(px(16.0))
+                    .pb(px(5.0))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.text_subtle)
+                    .child("LIBRARIES"),
+            );
+            for lib in libs {
+                let icon = match lib.kind {
+                    LibraryKind::Movies => "icons/film.svg",
+                    LibraryKind::Shows => "icons/tv.svg",
+                    LibraryKind::Music => "icons/music.svg",
+                    _ => "icons/folder.svg",
+                };
+                let dest = Destination::Library {
+                    server_id: lib.server_id.clone(),
+                    library_id: lib.id.clone(),
+                };
+                list = list.child(nav_row(
+                    format!("nav-lib-{}::{}", lib.server_id, lib.id),
+                    if self.servers.len() > 1 {
+                        format!("{} — {}", lib.title, lib.server_name)
+                    } else {
+                        lib.title.clone()
+                    },
+                    icon,
+                    dest,
+                    cx,
+                ));
+            }
+            if show_playlists {
+                let shortcut = &PLAYLISTS_SIDEBAR_SHORTCUT;
+                list = list.child(nav_row(
+                    shortcut.key.into(),
+                    shortcut.title.into(),
+                    shortcut.icon,
+                    shortcut.destination.clone(),
+                    cx,
+                ));
+            }
+        }
+
+        let more: Vec<_> = MORE_SIDEBAR_SHORTCUTS
+            .iter()
+            .filter(|shortcut| is_sidebar_item_visible(shortcut.key, &self.settings))
+            .collect();
+        if !more.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(11.0))
+                    .pt(px(16.0))
+                    .pb(px(5.0))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.text_subtle)
+                    .child("MORE"),
+            );
+            for shortcut in more {
+                list = list.child(nav_row(
+                    shortcut.key.into(),
+                    shortcut.title.into(),
+                    shortcut.icon,
+                    shortcut.destination.clone(),
+                    cx,
+                ));
+            }
+        }
+
+        let profile_name = self
+            .active_profile
+            .as_ref()
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "Default".into());
+
+        div()
+            .w(px(crate::theme::SIDEBAR_WIDTH))
+            .min_w(px(crate::theme::SIDEBAR_WIDTH))
+            .max_w(px(crate::theme::SIDEBAR_WIDTH))
+            .pt(px(top_inset))
+            .h_full()
+            .flex_none()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .child(list)
+            // Blended profile footer (exact same solid sidebar background, crisp SVG action buttons)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(p.border)
+                    .bg(p.sidebar)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("footer-profile-btn")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(8.0))
+                            .hover(|s| s.bg(p.surface_hover))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.open_profile_chooser(cx);
+                            }))
+                            .child(views::profile_avatar(
+                                self,
+                                self.active_profile
+                                    .as_ref()
+                                    .map(|p| p.id.as_str())
+                                    .unwrap_or("local"),
+                                &profile_name,
+                                self.active_profile
+                                    .as_ref()
+                                    .and_then(|p| p.avatar_url.as_deref()),
+                                28.0,
+                                p,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(SharedString::from(profile_name)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("footer-add-srv")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(p.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(views::icon_svg("icons/plus.svg", 15.0, p.text_muted))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.open_add_server(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Focusable for CinlumApp {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CinlumApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette_for_window(&self.settings, window);
+        set_palette(cx, p);
+        #[cfg(target_os = "macos")]
+        self.sync_window_controls(window);
+
+        let drag_height = views::content_drag_height(window);
+        let sidebar_inset = if drag_height > 0.0 {
+            velorra::WINDOW_TOP_INSET
+        } else {
+            0.0
+        };
+        let has_banner = matches!(
+            self.selection,
+            Destination::MediaDetail { .. } | Destination::CatalogDetail { .. }
+        );
+        let main_content = match &self.selection {
+            Destination::Home => views::home::render_home(self, p, cx),
+            Destination::Discover => views::search_explore::render_search(self, p, cx),
+            Destination::Explore => views::search_explore::render_explore(self, p, cx),
+            Destination::Search => views::search_explore::render_search(self, p, cx),
+            Destination::PersonDetail { key } => views::browse::render_person(self, key, p, cx),
+            Destination::CatalogDetail { key } => {
+                views::browse::render_catalog_detail(self, key, p, window, cx)
+            }
+            Destination::Library { .. } => views::library::render_library(self, p, cx),
+            Destination::Playlists => views::library::render_playlists(self, p, cx),
+            Destination::LiveTv => views::search_explore::render_live_tv(self, p, cx),
+            Destination::Downloads => views::search_explore::render_downloads(self, p, cx),
+            Destination::WatchTogether => views::watch_together::render_watch_together(self, p, cx),
+            Destination::ServerControls { server_id } => {
+                views::admin::render_admin(self, server_id, p, cx)
+            }
+            Destination::Settings => views::settings::render_settings(self, p, cx),
+            Destination::MediaDetail { .. } => views::detail::render_detail(self, p, window, cx),
+        };
+
+        div()
+            .id("cinlum-root")
+            .when(cx.has_global::<crate::theme::Inter>(), |root| {
+                root.font_family("Inter")
+            })
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .relative()
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.text)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .child(self.render_sidebar(p, sidebar_inset, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .bg(p.bg)
+                            .when(!has_banner, |el| el.pt(px(drag_height)))
+                            .child(main_content),
+                    ),
+            )
+            // Keep full-size window controls on the left without imposing their
+            // height on the content pane. The drag strip stays above scrolling art.
+            .when(drag_height > 0.0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(crate::theme::SIDEBAR_WIDTH))
+                        .h(px(sidebar_inset))
+                        .child(velorra::window_titlebar(window, p, |_, cx| cx.quit())),
+                )
+                .child(
+                    velorra::window_drag_region("content-drag")
+                        .absolute()
+                        .top_0()
+                        .left(px(crate::theme::SIDEBAR_WIDTH))
+                        .right_0()
+                        .h(px(drag_height))
+                        .block_mouse_except_scroll(),
+                )
+            })
+            .when_some(
+                views::player::render_music_mini_bar(self, p, cx),
+                |el, bar| el.child(bar),
+            )
+            // Global toast notification
+            .when_some(self.toast.clone(), |el, msg| {
+                el.child(toast_banner(
+                    "global-toast",
+                    msg,
+                    p,
+                    |app, _, cx| {
+                        app.toast = None;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
+            // Global error toast
+            .when_some(self.error_banner.clone(), |el, err| {
+                el.child(error_toast_banner(
+                    "global-error",
+                    format!("Error: {err} (click to dismiss)"),
+                    260.0,
+                    p,
+                    |app, _, cx| {
+                        app.error_banner = None;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
+            // Full-window GPU video player overlay
+            .when(
+                self.active_video.is_some()
+                    && self.pip_window.is_none()
+                    && self.mini_player.is_none(),
+                |el| el.child(views::player::render_video_player(self, p, window, cx)),
+            )
+            .when(
+                self.active_video.is_some()
+                    && self.pip_window.is_none()
+                    && self.mini_player.is_some(),
+                |el| {
+                    let mini = views::mini_player::render_mini_player(self, window, cx);
+                    if self.modal.is_some() {
+                        el.child(mini)
+                    } else {
+                        el.child(gpui::deferred(mini).with_priority(3))
+                    }
+                },
+            )
+            // Modal overlay
+            .when_some(views::settings::render_modal(self, p, cx), |el, modal| {
+                el.child(modal)
+            })
+            .child(velorra::window_resize_handles(window))
+    }
+}

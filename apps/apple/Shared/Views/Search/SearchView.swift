@@ -1,0 +1,118 @@
+import SwiftUI
+
+struct SearchView: View {
+    @EnvironmentObject private var appState: AppState
+    @State private var query = ""
+    @State private var results: SearchResults?
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var searchError: String?
+    @State private var submittedQuery = ""
+    @State private var selectedItem: MediaItem?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            CinlumSearchBar(
+                placeholder: "Search all libraries",
+                text: $query,
+                onSubmit: performSearch,
+                onClear: clearSearch
+            )
+            .padding(.horizontal, CinlumLayout.inset)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
+
+            if isSearching {
+                ProgressView("Searching all connected servers...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let searchError {
+                ContentUnavailableView("Search Unavailable", systemImage: "wifi.exclamationmark", description: Text(searchError))
+            } else if let res = results, res.movies.isEmpty && res.shows.isEmpty && res.episodes.isEmpty && res.music.isEmpty && res.people.isEmpty {
+                ContentUnavailableView.search(text: submittedQuery)
+            } else if let res = results {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 26) {
+                        if !res.movies.isEmpty { sectionRow("Movies", items: res.movies, style: .poster) }
+                        if !res.shows.isEmpty { sectionRow("TV Shows", items: res.shows, style: .poster) }
+                        if !res.episodes.isEmpty { sectionRow("Episodes", items: res.episodes, style: .landscape) }
+                        if !res.music.isEmpty { sectionRow("Music", items: res.music, style: .square) }
+                        if !res.people.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("People").cinlumText(.section).padding(.horizontal, CinlumLayout.inset)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(spacing: CinlumLayout.tv(16, 36)) {
+                                        ForEach(res.people, id: \.name) { p in
+                                            VStack {
+                                                Circle().fill(.quaternary)
+                                                    .frame(width: CinlumLayout.tv(64, 132), height: CinlumLayout.tv(64, 132))
+                                                    .overlay(Image(systemName: "person.fill").foregroundStyle(.secondary))
+                                                Text(p.name).font(.caption.bold()).lineLimit(1)
+                                            }
+                                            .frame(width: CinlumLayout.tv(82, 190))
+                                        }
+                                    }
+                                    .padding(.horizontal, CinlumLayout.inset)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 40)
+                }
+            } else {
+                ContentUnavailableView("Cross-Server Search", systemImage: "magnifyingglass", description: Text("Search every connected Plex, Jellyfin, and Emby server at once."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(CinlumTheme.background(for: appState.settings.themeMode))
+        .onChange(of: query) { _, value in if value.isEmpty { clearSearch() } }
+        .navigationDestination(item: $selectedItem) { item in
+            MediaDetailView(serverId: item.serverId, itemId: item.id, previewItem: item)
+        }
+    }
+
+    private func sectionRow(_ title: String, items: [MediaItem], style: MediaCardView.CardStyle) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).cinlumText(.section).padding(.horizontal, CinlumLayout.inset)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: CinlumLayout.tv(16, 36)) {
+                    ForEach(items, id: \.scopedID) { item in
+                        MediaCardView(
+                            item: item,
+                            style: style,
+                            onTap: { selectedItem = item },
+                            onPlay: { Task { await appState.playMedia(item) } }
+                        )
+                    }
+                }
+                .padding(.horizontal, CinlumLayout.inset)
+            }
+        }
+    }
+
+    private func clearSearch() {
+        searchTask?.cancel()
+        results = nil
+        searchError = nil
+        isSearching = false
+    }
+
+    private func performSearch() {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        clearSearch()
+        submittedQuery = trimmed
+        isSearching = true
+        searchTask = Task {
+            do {
+                let response = try await appState.engine.searchAllServers(query: trimmed)
+                guard !Task.isCancelled else { return }
+                results = response
+            } catch {
+                guard !Task.isCancelled else { return }
+                searchError = error.userFacingMessage
+            }
+            isSearching = false
+        }
+    }
+}

@@ -1,0 +1,29 @@
+# Contributing to Cinlum
+
+Thank you for helping improve Cinlum. Platform fixes, accessibility improvements, documentation, tests, and reproducible bug reports are useful contributions.
+
+## Before opening a change
+
+Check existing issues and pull requests. For a substantial feature, explain the user problem and intended platforms in an issue first. Features are not automatically identical on desktop, Apple, and Android.
+
+Make a branch and open a pull request. Keep changes focused, describe the resulting behavior, and include the checks you ran. All changes to main and nightly go through review. Never commit signing material, server tokens, personal databases, or private network configuration.
+
+## Build and test
+
+Follow [BUILDING.md](docs/BUILDING.md). Use the pinned Rust toolchain and committed dependency locks. Run relevant unit/integration tests, format Rust, and verify versions and credits. CI runs the supported platform matrix; a passing compile is not a substitute for native app tests.
+
+When fixing a behavior bug, prefer a regression test that fails for the actual bug. Use generated fixtures and local mock servers. Tests must not require a contributor's Plex, Jellyfin, or Emby account.
+
+## Licensing and attribution
+
+Contributions to the application are under GPL-3.0-only. You must have the right to contribute the code or assets. Preserve existing copyright and license notices and document new third-party components in CREDITS.md and the generated inventories. Do not copy upstream logos, product registrations, or credentials into the project.
+
+## Bug reports
+
+Include the app version/channel, operating system and architecture, server type/version where relevant, expected behavior, actual behavior, and reproduction steps. Screenshots and short logs help when they contain no sensitive information.
+
+Remove tokens, passwords, private server addresses, user identifiers, and private media metadata before sharing logs. Report security issues through [SECURITY.md](SECURITY.md).
+
+## Review and releases
+
+The [release guide](docs/RELEASING.md) documents stable and nightly branches, version changes, reproducible source information, signing, and manual publication. A pull request should not create a release tag or publish artifacts.

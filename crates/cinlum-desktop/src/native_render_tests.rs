@@ -1,0 +1,256 @@
+use super::*;
+
+struct FixtureDirectory(std::path::PathBuf);
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+#[ignore = "requires local ffmpeg and libmpv; validates idle video rendering and resize"]
+fn idle_callbacks_skip_readback_but_resize_and_invalidation_redraw() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    let fixture = FixtureDirectory(
+        std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("cinlum-idle-render-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    let clip = fixture.0.join("paused.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=10",
+                "-t",
+                "4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let session = PlaybackSessionInfo {
+        stream_url: clip.to_string_lossy().into_owned(),
+        hls_stream_url: None,
+        container: Some("mp4".into()),
+        is_direct_play: true,
+        is_offline: true,
+        headers: vec![],
+        version_id: "idle-test".into(),
+        audio_streams: vec![],
+        subtitle_streams: vec![],
+        chapters: vec![],
+        markers: vec![],
+        resume_position_ms: 0,
+        next_item: None,
+        scrub_bif_url: None,
+    };
+    let settings = AppSettings {
+        hardware_decoding: false,
+        audio_passthrough: false,
+        ..Default::default()
+    };
+    let player = MpvPlayer::start_video(&session, &settings, None, None, None).unwrap();
+    assert!(
+        player
+            .get_string("options/clipboard-backends")
+            .is_none_or(|value| value.is_empty())
+    );
+    player.set_render_size(1280, 720);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let stats = player.poll_stats();
+        assert!(stats.error.is_none(), "{stats:?}");
+        if player.render_next_frame().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "video did not produce its first frame"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    player.set_flag("pause", true);
+    // Drain genuine pause/renderer updates before delivering callbacks with no new pixels.
+    for _ in 0..30 {
+        player.poll_stats();
+        player.render_next_frame();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = Instant::now();
+    let mut readbacks = 0;
+    for _ in 0..120 {
+        // The native callback signals that update() must run, not that a new frame exists.
+        unsafe {
+            mpv_sw_update_cb(
+                (&*player.frame_dirty as *const AtomicBool)
+                    .cast_mut()
+                    .cast(),
+            )
+        };
+        readbacks += usize::from(player.render_next_frame().is_some());
+    }
+    eprintln!(
+        "idle-render: 120 callbacks, {readbacks} readbacks at 1280x720, {:.6} seconds, gpu={}",
+        started.elapsed().as_secs_f64(),
+        player.supports_shaders(),
+    );
+    assert_eq!(
+        readbacks, 0,
+        "idle notifications must not allocate or upload a duplicate frame"
+    );
+
+    player.invalidate_frame();
+    assert!(
+        player.render_next_frame().is_some(),
+        "explicit invalidation must still redraw a paused frame"
+    );
+    player.set_render_size(640, 360);
+    let resized = player
+        .render_next_frame()
+        .expect("resizing a paused video must redraw");
+    assert_eq!(resized.size(0).width.0, 640);
+    assert_eq!(resized.size(0).height.0, 360);
+
+    player.command(&["seek", "1.5", "absolute"]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let stats = player.poll_stats();
+        if stats.current_time_ms >= 1400 && player.render_next_frame().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "seeking while paused must deliver a new frame"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "requires local ffmpeg and libmpv; validates external subtitle loading"]
+fn external_subtitles_are_selected_after_initial_load_and_media_replacement() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let fixture = FixtureDirectory(
+        std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("cinlum-subtitle-fixture-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    let clip = fixture.0.join("clip.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=10",
+                "-t",
+                "8",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y"
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let first = fixture.0.join("first.srt");
+    let second = fixture.0.join("second.srt");
+    std::fs::write(&first, "1\n00:00:00,000 --> 00:00:07,500\nFIRST SUBTITLE\n").unwrap();
+    std::fs::write(
+        &second,
+        "1\n00:00:00,000 --> 00:00:07,500\nREPLACEMENT SUBTITLE\n",
+    )
+    .unwrap();
+    let session = PlaybackSessionInfo {
+        stream_url: clip.to_string_lossy().into_owned(),
+        hls_stream_url: None,
+        container: Some("mp4".into()),
+        is_direct_play: true,
+        is_offline: true,
+        headers: vec![],
+        version_id: "subtitle".into(),
+        audio_streams: vec![],
+        subtitle_streams: vec![],
+        chapters: vec![],
+        markers: vec![],
+        resume_position_ms: 0,
+        next_item: None,
+        scrub_bif_url: None,
+    };
+    let settings = AppSettings {
+        hardware_decoding: false,
+        audio_passthrough: false,
+        ..Default::default()
+    };
+    let player = MpvPlayer::start_video(&session, &settings, None, None, first.to_str()).unwrap();
+    let wait = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stats = player.poll_stats();
+            assert!(stats.error.is_none(), "{stats:?}");
+            player.render_next_frame();
+            if player
+                .get_string("sub-text")
+                .is_some_and(|text| text.contains(expected))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {expected}: tracks={:?}",
+                player.get_string("track-list")
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("FIRST SUBTITLE");
+    player
+        .load_video(&session, &settings, None, None, second.to_str())
+        .unwrap();
+    wait("REPLACEMENT SUBTITLE");
+    player
+        .load_video(&session, &settings, None, None, first.to_str())
+        .unwrap();
+    player.select_subtitle_track(None, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while player.media_loading.load(Ordering::Acquire) {
+        player.poll_stats();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        player.get_string("sid").as_deref(),
+        Some("no"),
+        "Off must cancel a queued sidecar"
+    );
+}

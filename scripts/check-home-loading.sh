@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+# Compile the actual AppState with release optimization. This catches result
+# delivery failures that Rust tests and Swift typechecking cannot detect.
+swiftc -O -parse-as-library \
+    -import-objc-header apps/apple/Shared/Generated/cinlum_coreFFI.h \
+    -I apps/apple/Shared/Generated -L target/release -lcinlum_core \
+    -Xlinker -rpath -Xlinker "$ROOT_DIR/target/release" \
+    apps/apple/Shared/Generated/cinlum_core.swift \
+    apps/apple/Shared/State/AppState.swift \
+    apps/apple/Shared/State/PlaybackVersions.swift \
+    apps/apple/Shared/State/ModelExtensions.swift \
+    apps/apple/Shared/Player/MusicPlayerEngine.swift \
+    apps/apple/Shared/Player/PlexHLS.swift \
+    apps/apple/Shared/Player/SkipMarkers.swift \
+    apps/apple/Shared/Theme/CinlumTheme.swift \
+    apps/apple/Shared/Theme/PlatformBridge.swift \
+    scripts/tests/home_loading.swift -o target/home-loading-check
+python3 - <<'PY'
+import http.server
+import json
+import os
+import subprocess
+import tempfile
+import threading
+
+class Server(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if '/hubs/search' in self.path or '/library/metadata/' in self.path:
+            def movie(key, library, resolution, codec):
+                return {'ratingKey': key, 'type': 'movie', 'title': 'Example', 'year': 2026,
+                        'librarySectionTitle': library, 'guid': 'plex://movie/example',
+                        'Media': [{'id': 42, 'videoResolution': resolution, 'videoCodec': codec,
+                                   'Part': [{'id': int(key), 'key': '/library/parts/' + key + '/file'}]}]}
+            hd = movie('1', 'Movies', '1080', 'h264')
+            uhd = movie('2', 'Movies UHD', '4k', 'hevc')
+            if '/hubs/search' in self.path:
+                body = {'MediaContainer': {'Hub': [{'type': 'movie', 'Metadata': [hd, uhd]}]}}
+            else:
+                body = {'MediaContainer': {'Metadata': [uhd if '/metadata/2?' in self.path else hd]}}
+        elif '/recentlyAdded' in self.path:
+            body = {'MediaContainer': {'Metadata': [{'ratingKey': '1', 'title': 'Example', 'type': 'movie', 'year': 2026}]}}
+        elif self.path.startswith('/library/sections'):
+            body = {'MediaContainer': {'Directory': [{'key': '1', 'title': 'Movies', 'type': 'movie'}]}}
+        elif self.path.startswith('/hubs'):
+            body = {'MediaContainer': {'Hub': [{'hubIdentifier': 'home.movies.recent', 'title': 'Recently Added Movies', 'Metadata': [{'ratingKey': '1', 'title': 'Example', 'type': 'movie', 'year': 2026}]}, {'hubIdentifier': 'home.continue', 'title': 'Continue Watching', 'Metadata': [{'ratingKey': '2', 'title': 'First Blood', 'type': 'episode', 'grandparentTitle': 'Dexter', 'parentIndex': 5, 'index': 5}]}, {'hubIdentifier': 'home.popular', 'title': 'Popular in Your Libraries', 'Metadata': [{'ratingKey': '3', 'title': 'Recommended Film', 'type': 'movie', 'year': 2026}]}]}}
+        else:
+            body = {'MediaContainer': {}}
+        payload = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_):
+        pass
+
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Server)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+with tempfile.TemporaryDirectory(prefix='cinlum-home-check-') as directory:
+    env = dict(os.environ, CINLUM_DATA_DIR=directory, CINLUM_TEST_SERVER=f'http://127.0.0.1:{server.server_port}')
+    subprocess.run(['target/home-loading-check'], env=env, check=True, timeout=20)
+server.shutdown()
+PY

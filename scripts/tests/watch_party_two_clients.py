@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Run two real desktop clients against an OWP relay and synthetic Plex media.
+
+Build: cargo build -p cinlum-desktop --features debug-bridge
+Run: python3 scripts/tests/watch_party_two_clients.py
+Requires ffmpeg and native libmpv. Uses public relays by default; --relay accepts
+an OWP-compatible relay URL. Leaves logs/results in a fresh directory under /tmp.
+No user data or media-server credentials are read or copied.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+
+class Client:
+    def __init__(self, binary, root, name):
+        self.root = root / name
+        self.debug = self.root / 'debug'
+        self.debug.mkdir(parents=True)
+        self.log = (self.root / 'app.log').open('w')
+        env = os.environ.copy()
+        env.update(CINLUM_DATA_DIR=str(self.root / 'data'),
+                   VELORRA_DEBUG_DIR=str(self.debug), GPUI_DEBUG_DIR=str(self.debug))
+        self.process = subprocess.Popen([str(binary), '--background'], env=env,
+                                        stdout=self.log, stderr=subprocess.STDOUT)
+
+    def command(self, action, **args):
+        ident = time.time_ns()
+        tmp = self.debug / 'command.tmp'
+        tmp.write_text(json.dumps(dict(id=ident, action=action, **args)))
+        tmp.replace(self.debug / 'command.json')
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError(f'{self.root.name} exited: {self.process.returncode}')
+            try:
+                response = json.loads((self.debug / 'response.json').read_text())
+                if response.get('id') == ident:
+                    assert response['ok'], response
+                    return response.get('result')
+            except (FileNotFoundError, json.JSONDecodeError):
+                pass
+            time.sleep(.05)
+        raise TimeoutError(f'{self.root.name}: {action}')
+
+    def state(self):
+        return self.command('state')['app']
+
+    def wait(self, predicate, label, timeout=25):
+        deadline = time.monotonic() + timeout
+        state = None
+        while time.monotonic() < deadline:
+            state = self.state()
+            if predicate(state):
+                return state
+            time.sleep(.15)
+        raise AssertionError(f'{self.root.name}: {label}: {json.dumps(state)}')
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                self.command('quit')
+                self.process.wait(timeout=5)
+            except (AssertionError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+                self.process.terminate()
+                self.process.wait(timeout=5)
+        self.log.close()
+
+
+def start_media_server(root):
+    clip = root / 'clip.mp4'
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+                    '-i', 'testsrc2=size=320x180:rate=24', '-t', '180', '-c:v',
+                    'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                    '-movflags', '+faststart', str(clip)], check=True)
+
+    def item(ident):
+        return dict(ratingKey=ident, type='movie', title=f'Party fixture {ident}',
+                    year=2026, duration=180000,
+                    Media=[dict(id=1, container='mp4', videoResolution='sd',
+                                Part=[dict(id=1, key='/clip.mp4', Stream=[])])])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == '/clip.mp4':
+                data = clip.read_bytes()
+                total = len(data)
+                start, end = 0, total - 1
+                ranged = self.headers.get('Range', '').startswith('bytes=')
+                if ranged:
+                    low, high = self.headers['Range'][6:].split('-', 1)
+                    start = int(low or 0)
+                    end = min(int(high) if high else end, end)
+                data = data[start:end + 1]
+                self.send_response(206 if ranged else 200)
+                self.send_header('Content-Type', 'video/mp4')
+                self.send_header('Accept-Ranges', 'bytes')
+                if ranged:
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+            else:
+                container = {}
+                if path == '/identity':
+                    container = dict(machineIdentifier='party-fixture')
+                elif path == '/library/sections':
+                    container = dict(Directory=[dict(key='1', title='Fixture', type='movie')])
+                elif path.startswith('/library/metadata/'):
+                    container = dict(Metadata=[item(path.split('/')[3])])
+                elif path.endswith('/all') or path.endswith('/recentlyAdded'):
+                    container = dict(Metadata=[item('one'), item('two')], size=2, totalSize=2)
+                data = json.dumps(dict(MediaContainer=container)).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def ready(state, ident='one'):
+    video = state.get('playback')
+    return (video and video['item_id'] == ident and video['has_frame']
+            and not video['is_buffering'] and not video['error'])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, default=Path('target/debug/cinlum'))
+    parser.add_argument('--relay', default='')
+    args = parser.parse_args()
+    root = Path(tempfile.mkdtemp(prefix='cinlum-two-clients-', dir='/tmp'))
+    print(f'Artifacts: {root}', flush=True)
+    clients = []
+    server = start_media_server(root)
+    results = []
+
+    def passed(label, host, guest):
+        snapshot = dict(check=label, host=host.state(), guest=guest.state())
+        results.append(snapshot)
+        (root / 'results.json').write_text(json.dumps(results, indent=2))
+        print(f'PASS {label}', flush=True)
+
+    try:
+        host = Client(args.binary.resolve(), root, 'host')
+        clients.append(host)
+        guest = Client(args.binary.resolve(), root, 'guest')
+        clients.append(guest)
+        for client, name in [(host, 'QA Host'), (guest, 'QA Guest')]:
+            client.command('ping')
+            client.command('fixture_server', server=dict(
+                id='party-fixture', name='Party Fixture', server_type='Plex',
+                base_url=f'http://127.0.0.1:{server.server_port}',
+                alternate_urls=[], access_token='fixture', user_id=None,
+                machine_id='party-fixture', is_owned=True, is_online=True,
+                profile_id='default'))
+            client.wait(lambda s: s['server_count'] == 1, 'fixture server')
+            client.command('wt_configure', relay=args.relay, name=name)
+            client.command('watch_together')
+        assert host.process.pid != guest.process.pid
+        host.command('wt_create')
+        hs = host.wait(lambda s: (s.get('watch_together') or {}).get('is_host'), 'create room')
+        code = hs['watch_together']['room_code']
+        host.command('play', server_id='party-fixture', item_id='one')
+        host.wait(ready, 'host decoded video')
+        # Freeze the host at a nonzero position and non-default rate before late join.
+        host.wait(lambda s: s['watch_together']['phase'] == 'playing' and s['playback']['is_playing'],
+                  'host initial barrier released')
+        host.command('player_action', name='play_pause')
+        host.wait(lambda s: s['watch_together']['phase'] == 'paused' and not s['playback']['is_playing'],
+                  'host paused')
+        host.command('player_action', name='seek_forward')
+        host.command('player_action', name='speed_up')
+        host.wait(lambda s: s['watch_together']['playback_rate'] == 1.25, 'relay rate')
+        guest.command('wt_join', code=code)
+        guest.wait(ready, 'late-join decoded video')
+        guest.wait(lambda s: not s['playback']['is_playing'] and s['playback']['speed'] == 1.25,
+                   'late-join pause and speed')
+        h, g = host.state(), guest.state()
+        assert abs(h['playback']['position_ms'] - g['playback']['position_ms']) < 1500
+        assert len(g['watch_together']['participants']) == 2
+        passed('two processes: late join adopts media, paused position and 1.25x', host, guest)
+
+        before = guest.state()['playback']
+        guest.command('player_action', name='play_pause')
+        time.sleep(.6)
+        assert guest.state()['playback']['is_playing'] == before['is_playing']
+        assert not guest.state()['watch_together']['can_control']
+        passed('host-only guest cannot control playback', host, guest)
+
+        host.command('player_action', name='play_pause')
+        guest.wait(lambda s: s['playback']['is_playing'] and s['watch_together']['phase'] == 'playing',
+                   'host resume propagated and relay released barrier')
+        time.sleep(2)
+        h, g = host.state()['playback'], guest.state()['playback']
+        assert abs(h['position_ms'] - g['position_ms']) < 1500, (h, g)
+        passed('host resume advances both players within 1.5 seconds', host, guest)
+        guest.command('wt_leave')
+        guest.command('close_video')
+        guest.command('wt_join', code=code)
+        guest.wait(ready, 'playing late join decoded video')
+        guest.wait(lambda s: s['playback']['is_playing'], 'playing late join resumes')
+        h, g = host.state()['playback'], guest.state()['playback']
+        assert abs(h['position_ms'] - g['position_ms']) < 1500, (h, g)
+        passed('late join while host is playing', host, guest)
+        host.command('player_action', name='play_pause')
+        guest.wait(lambda s: not s['playback']['is_playing'], 'host pause propagated')
+        passed('host pause propagated', host, guest)
+        before = guest.state()['playback']['position_ms']
+        host.command('player_action', name='seek_forward')
+        guest.wait(lambda s: s['playback']['position_ms'] > before + 7000, 'host seek propagated')
+        passed('host seek propagated', host, guest)
+        host.command('player_action', name='speed_up')
+        guest.wait(lambda s: s['playback']['speed'] == 1.5, 'rate propagated')
+        passed('host speed change propagated', host, guest)
+        host.command('switch_media', item_id='two')
+        host.wait(lambda s: ready(s, 'two'), 'host replacement decoded')
+        guest.wait(lambda s: ready(s, 'two'), 'guest replacement decoded')
+        guest.wait(lambda s: s['watch_together']['phase'] == 'playing',
+                   'media epoch barrier released')
+        passed('media replacement opens and decodes on both clients', host, guest)
+
+        guest.command('wt_leave')
+        guest.wait(lambda s: s['watch_together'] is None, 'guest left')
+        guest.command('wt_join', code=code)
+        guest.wait(lambda s: ready(s, 'two') and s.get('watch_together') and len(s['watch_together']['participants']) == 2,
+                   'guest rejoined')
+        passed('guest leave and rejoin', host, guest)
+        host.command('wt_configure', shared_control=True)
+        guest.wait(lambda s: s['watch_together']['can_control'], 'shared control granted')
+        if guest.state()['playback']['is_playing']:
+            guest.command('player_action', name='play_pause')
+            host.wait(lambda s: not s['playback']['is_playing'], 'guest pause propagated')
+        guest.command('player_action', name='play_pause')
+        host.wait(lambda s: s['playback']['is_playing'], 'guest resume propagated')
+        passed('shared control: guest controls host playback', host, guest)
+        host.command('wt_end')
+        guest.wait(lambda s: not (s.get('watch_together') or {}).get('is_connected'), 'room ended')
+        passed('host ends room and guest disconnects', host, guest)
+    finally:
+        if clients:
+            try:
+                clients[0].command('wt_end')
+            except (AssertionError, RuntimeError, TimeoutError):
+                pass
+        for client in reversed(clients):
+            client.close()
+        server.shutdown()
+        server.server_close()
+    print(f'Completed {len(results)} checks. Artifacts: {root}', flush=True)
+
+
+if __name__ == '__main__':
+    main()

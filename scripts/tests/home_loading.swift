@@ -1,0 +1,170 @@
+import Foundation
+
+@main
+struct HomeLoadingCheck {
+    @MainActor
+    static func main() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["CINLUM_DATA_DIR"],
+              let address = ProcessInfo.processInfo.environment["CINLUM_TEST_SERVER"] else {
+            fatalError("An isolated data directory and test server are required")
+        }
+        // A Plex decision must refer to the exact playlist session, including
+        // the selected version and percent-encoded metadata path.
+        let playlist = URL(string: address + "/prefix/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1&mediaIndex=1&session=old&X-Plex-Session-Identifier=old&directStream=1&directStreamAudio=1&X-Plex-Token=x%2By%3D")!
+        let request = PlexHLS(playlist)!
+        precondition(request.playlist == playlist)
+        precondition(request.decision.path == "/prefix/video/:/transcode/universal/decision")
+        precondition(request.decision.query == playlist.query)
+        let retry = PlexHLS(playlist, restarting: true)!
+        precondition(retry.decision.query == retry.playlist.query)
+        precondition(retry.playlist.absoluteString.contains("path=%2Flibrary%2Fmetadata%2F1&mediaIndex=1"))
+        precondition(retry.playlist.absoluteString.contains("directStream=0&directStreamAudio=0&X-Plex-Token=x%2By%3D"))
+        let fields = URLComponents(url: retry.playlist, resolvingAgainstBaseURL: false)!.queryItems!
+        let newSession = fields.first { $0.name == "session" }!.value!
+        precondition(newSession != "old" && fields.first { $0.name == "X-Plex-Session-Identifier" }?.value == newSession)
+        precondition(PlexHLS(URL(string: address + "/Videos/1/master.m3u8")!) == nil)
+        let engine = try CinlumEngine(dataDir: directory)
+        try engine.addManualServer(server: ServerConnection(
+            id: "test-server", name: "Test Server", serverType: .plex, baseUrl: address,
+            alternateUrls: [], accessToken: "fixture", userId: nil, machineId: "fixture",
+            isOwned: true, isOnline: true, profileId: "default"
+        ))
+        let search = try await engine.searchAllServers(query: "Example")
+        precondition(search.movies.count == 1 && search.movies[0].alternateCopies.count == 1)
+        let hd = try await engine.getMediaDetail(serverId: "test-server", itemId: "1")
+        for preview in [search.movies[0], hd.item] {
+            let alternates = await PlaybackVersion.otherCopies(of: hd.item, preview: preview, engine: engine)
+            let choices = PlaybackVersion.choices(for: [hd] + alternates)
+            precondition(choices.count == 2 && Set(choices.map(\.id)).count == 2, "Version IDs can repeat across libraries")
+            let uhd = choices[0]
+            precondition(uhd.badges.resolution == "4K" && uhd.detail.item.libraryTitle == "Movies UHD")
+            let playback = try await engine.preparePlayback(serverId: uhd.id.server, itemId: uhd.id.item,
+                                                            versionId: uhd.id.version, quality: .original)
+            precondition(playback.session.isDirectPlay && playback.session.streamUrl.contains("/parts/2/"))
+        }
+        let state = AppState()
+        for _ in 0..<100 {
+            if state.checkedServerIds.contains("test-server") { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        precondition(state.checkedServerIds.contains("test-server"), "Release home loading never published its result")
+        precondition(state.libraries.count == 1, "Libraries missing from sidebar")
+        precondition(state.discoverHubs.count == 3, "Server rows missing")
+        precondition(state.serverStatus(state.servers[0]) == "Online")
+        state.setSidebarVisible("test-server::1", visible: false)
+        precondition(state.visibleLibraries.isEmpty)
+        let saved = try engine.getSettings()
+        precondition(saved.hiddenSidebarItems.contains("test-server::1"))
+        state.setSidebarVisible("test-server::1", visible: true)
+        precondition(state.visibleLibraries.count == 1)
+        precondition(state.selection == .home, "Home must be the initial destination")
+        precondition(state.orderedHomeHubs.count == 2)
+        precondition(state.discoveryHubs.count == 1)
+        let recommendations = state.discoveryHubs.map(\.id)
+        precondition(Set(state.orderedHomeHubs.map(\.id)).isDisjoint(with: recommendations))
+        precondition(state.discoveryFeaturedItem?.title == "Recommended Film")
+        precondition(state.homeFeaturedItem?.title == "First Blood")
+        let originalOrder = state.orderedHomeHubs.map(\.id)
+        state.moveHomeSection(originalOrder[0], by: 1)
+        precondition(state.orderedHomeHubs.map(\.id) == originalOrder.reversed())
+        state.setHomeSectionVisible(originalOrder[0], visible: false)
+        state.setHomeSectionVisible("featured", visible: false)
+        precondition(state.visibleHomeHubs.count == 1 && !state.homeFeaturedVisible)
+        precondition(state.discoveryHubs.map(\.id) == recommendations, "Home layout must not change Discover")
+        precondition(state.discoveryFeaturedItem?.title == "Recommended Film")
+        let homeSettings = try engine.getSettings()
+        precondition(homeSettings.hiddenHomeSections.contains(originalOrder[0]))
+        precondition(homeSettings.hiddenHomeSections.contains("featured"))
+        precondition(homeSettings.homeSectionOrder == Array(originalOrder.reversed()))
+        let restored = AppState()
+        precondition(restored.settings.hiddenHomeSections == homeSettings.hiddenHomeSections)
+        for _ in 0..<100 {
+            if restored.checkedServerIds.contains("test-server") { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        precondition(restored.visibleHomeHubs.map(\.id) == state.visibleHomeHubs.map(\.id))
+        precondition(restored.orderedHomeHubs.map(\.id) == state.orderedHomeHubs.map(\.id))
+        let episode = state.discoverHubs.flatMap(\.items).first { $0.mediaType == .episode }!
+        precondition(episode.episodeContext == "Dexter · S05 E05")
+        var special = episode
+        special.parentIndexNumber = 0
+        special.indexNumber = 1
+        precondition(special.episodeNumber == "S00 E01")
+        special.parentIndexNumber = nil
+        precondition(special.episodeNumber == "E01")
+        special.indexNumber = nil
+        precondition(special.episodeNumber == nil)
+        special.mediaType = .movie
+        precondition(special.episodeContext == nil)
+        state.resetHomeLayout()
+        precondition(state.visibleHomeHubs.count == 2 && state.homeFeaturedVisible)
+        precondition(state.orderedHomeHubs.map(\.id) == originalOrder)
+        for hub in state.orderedHomeHubs { state.setHomeSectionVisible(hub.id, visible: false) }
+        precondition(state.visibleHomeHubs.isEmpty && state.discoveryHubs.map(\.id) == recommendations)
+        precondition(state.homeFeaturedItem == nil, "Hidden rows must not supply the featured title")
+        state.resetHomeLayout()
+        try engine.addManualServer(server: ServerConnection(
+            id: "second", name: "Another Server", serverType: .plex, baseUrl: address,
+            alternateUrls: [], accessToken: "fixture2", userId: nil, machineId: "fixture2",
+            isOwned: false, isOnline: true, profileId: "default"
+        ))
+        state.refreshLocalState()
+        await state.refreshAll()
+        precondition(Set(state.visibleLibraries.map(state.libraryTitle)) == ["Another Server — Movies", "Test Server — Movies"])
+        precondition(state.orderedHomeHubs.count == 3, "One shared Continue Watching and two library rows expected")
+        let recent = state.orderedHomeHubs.filter { $0.serverId != nil }
+        precondition(Set(recent.map(state.homeTitle)) == ["Recently Added · Another Server — Movies", "Recently Added · Test Server — Movies"])
+        state.setHomeSectionVisible(recent[0].id, visible: false)
+        state.setSidebarVisible("second::1", visible: false)
+        precondition(state.visibleLibraries.map(\.serverId) == ["test-server"])
+        precondition(state.visibleHomeHubs.contains { $0.id == recent[1].id })
+        var skipSettings = AppState.defaultSettings()
+        let chapterData: [(String, Int64, Int64)] = [
+            ("Recap", 0, 30_000), ("Intro", 30_000, 90_000),
+            ("Episode", 90_000, 2_400_000), ("Credits", 2_400_000, 2_460_000)
+        ]
+        let chapters = chapterData.enumerated().map { index, span in
+            Chapter(id: String(index), title: span.0, startMs: span.1, endMs: span.2, thumbUrl: nil)
+        }
+        let markers = SkipMarkers.resolve(chapters: chapters, markers: [], durationMs: 2_460_000, isEpisode: true)
+        precondition(markers.map(\.kind) == [.recap, .intro, .credits])
+        precondition(skipSettings.skipMode(for: .intro) == .showButton)
+        precondition(skipSettings.skipMode(for: .recap) == .showButton)
+        precondition(SkipMarkers.active(at: 15_000, markers: markers, settings: skipSettings)?.kind == .recap)
+        skipSettings.skipRecapMode = .disabled
+        precondition(SkipMarkers.active(at: 15_000, markers: markers, settings: skipSettings) == nil)
+        skipSettings.autoSkipIntro = true
+        precondition(skipSettings.skipMode(for: .intro) == .autoSkip, "Legacy automatic skip must migrate")
+        skipSettings.skipIntroMode = .showButton
+        precondition(skipSettings.skipMode(for: .intro) == .showButton, "Explicit mode must override legacy toggle")
+        let generic = [Chapter(id: "0", title: "Chapter 1", startMs: 0, endMs: 213_213, thumbUrl: nil),
+            Chapter(id: "1", title: "Chapter 2", startMs: 213_213, endMs: 3_064_096, thumbUrl: nil)]
+        let opening = SkipMarkers.resolve(chapters: generic, markers: [], durationMs: 3_064_096, isEpisode: true)
+        precondition(opening.count == 1 && opening[0].kind == .openingChapter && opening[0].endMs == 213_213)
+        skipSettings.skipIntroMode = .autoSkip
+        precondition(skipSettings.skipMode(for: .openingChapter) == .showButton, "Generic opening must never auto-skip story")
+        skipSettings.skipIntroMode = .disabled
+        precondition(skipSettings.skipMode(for: .openingChapter) == .disabled)
+        precondition(SkipMarkers.resolve(chapters: generic, markers: [], durationMs: 3_064_096, isEpisode: false).isEmpty)
+        let serverIntro = MediaMarker(kind: .intro, startMs: 45_000, endMs: 100_000)
+        let resolved = SkipMarkers.resolve(chapters: chapters, markers: [serverIntro], durationMs: 2_460_000, isEpisode: true)
+        precondition(resolved.filter { $0.kind == .intro } == [serverIntro])
+        skipSettings.skipCreditsMode = .disabled
+        try engine.saveSettings(settings: skipSettings)
+        let restoredSkip = try engine.getSettings()
+        precondition(restoredSkip.skipIntroMode == .disabled && restoredSkip.skipCreditsMode == .disabled)
+        precondition(state.canManageServer("test-server"))
+        precondition(!state.canManageServer("second") && !state.canManageServer("missing"))
+        precondition(state.activeProfile?.name == "Default" && state.profiles.count == 1)
+        let guest = try engine.createProfile(name: "Guest", avatarUrl: nil, plexHomeUuid: nil, pin: nil)
+        _ = try await state.engine.switchProfileAuthenticated(identifier: guest.id, pin: nil)
+        state.refreshLocalState()
+        precondition(state.servers.isEmpty && state.libraries.isEmpty && state.discoverHubs.isEmpty)
+        precondition(!state.canManageServer("test-server"))
+        _ = try await state.engine.switchProfileAuthenticated(identifier: "default", pin: nil)
+        state.refreshLocalState()
+        precondition(state.servers.count == 2 && state.libraries.count == 2)
+        precondition(state.canManageServer("test-server") && !state.canManageServer("second"))
+        print("Optimized Swift home, server controls, local profiles, layout, episode metadata and skip checks passed")
+    }
+}

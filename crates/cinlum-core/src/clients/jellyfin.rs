@@ -1,0 +1,1168 @@
+use crate::clients::plex::urlencoding;
+use crate::error::{CinlumError, Result};
+use crate::models::*;
+use reqwest::{Client, header};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+
+pub struct JellyfinClient {
+    http: Client,
+    device_id: String,
+}
+
+impl JellyfinClient {
+    pub fn new(device_id: String) -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("reqwest client");
+        Self { http, device_id }
+    }
+
+    fn auth_header(&self, server_type: ServerType, token: Option<&str>) -> header::HeaderMap {
+        let mut h = header::HeaderMap::new();
+        let scheme = match server_type {
+            ServerType::Emby => "Emby",
+            _ => "MediaBrowser",
+        };
+        let mut val = format!(
+            "{} Client=\"Cinlum\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"",
+            scheme,
+            super::DEVICE,
+            self.device_id,
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(t) = token {
+            val.push_str(&format!(", Token=\"{}\"", t));
+            if let Ok(v) = header::HeaderValue::from_str(t) {
+                h.insert("X-Emby-Token", v);
+            }
+        }
+        if let Ok(v) = header::HeaderValue::from_str(&val) {
+            h.insert("X-Emby-Authorization", v.clone());
+            h.insert(header::AUTHORIZATION, v);
+        }
+        h.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/json"),
+        );
+        h
+    }
+
+    /// Broadcast UDP discovery for Jellyfin/Emby servers on LAN (port 7359).
+    pub async fn discover_local_servers(&self) -> Result<Vec<DiscoveredServer>> {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        socket.set_broadcast(true)?;
+        let _ = socket
+            .send_to(b"who is JellyfinServer?", "255.255.255.255:7359")
+            .await;
+        let _ = socket
+            .send_to(b"who is EmbyServer?", "255.255.255.255:7359")
+            .await;
+
+        let mut found = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), socket.recv_from(&mut buf)).await
+            {
+                Ok(Ok((len, _))) => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&buf[..len]) {
+                        let id = v["Id"].as_str().unwrap_or("").to_string();
+                        let name = v["Name"].as_str().unwrap_or("Media Server").to_string();
+                        let address = v["Address"].as_str().unwrap_or("").to_string();
+                        if !address.is_empty()
+                            && !found
+                                .iter()
+                                .any(|s: &DiscoveredServer| s.address == address)
+                        {
+                            let server_type = if name.to_lowercase().contains("emby") {
+                                ServerType::Emby
+                            } else {
+                                ServerType::Jellyfin
+                            };
+                            found.push(DiscoveredServer {
+                                id,
+                                name,
+                                address,
+                                server_type,
+                            });
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(found)
+    }
+
+    pub async fn authenticate(
+        &self,
+        base_url: &str,
+        username: &str,
+        password: &str,
+        server_type: ServerType,
+        profile_id: &str,
+    ) -> Result<ServerConnection> {
+        let base = base_url.trim_end_matches('/');
+        let url = format!("{}/Users/AuthenticateByName", base);
+        let response = self
+            .http
+            .post(&url)
+            .headers(self.auth_header(server_type, None))
+            .json(&json!({ "Username": username, "Pw": password }))
+            .send()
+            .await?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(CinlumError::Auth {
+                message: "Sign-in rejected. Check your username, password and server access."
+                    .into(),
+            });
+        }
+        let resp: Value = response.error_for_status()?.json().await?;
+
+        let access_token = resp["AccessToken"]
+            .as_str()
+            .ok_or_else(|| CinlumError::Auth {
+                message: "Missing AccessToken in server response".into(),
+            })?
+            .to_string();
+        let user_id = resp["User"]["Id"].as_str().map(|s| s.to_string());
+        let server_id = resp["ServerId"]
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        let name = self.server_name(base, server_type).await;
+        let prefix = match server_type {
+            ServerType::Emby => "emby",
+            _ => "jf",
+        };
+        Ok(ServerConnection {
+            id: format!("{}-{}", prefix, server_id),
+            name,
+            server_type,
+            base_url: base.to_string(),
+            alternate_urls: Vec::new(),
+            access_token,
+            user_id,
+            machine_id: server_id,
+            is_owned: true,
+            is_online: true,
+            profile_id: profile_id.to_string(),
+        })
+    }
+
+    async fn server_name(&self, base: &str, kind: ServerType) -> String {
+        let fallback = if kind == ServerType::Emby {
+            "Emby Server"
+        } else {
+            "Jellyfin Server"
+        };
+        if let Ok(response) = self
+            .http
+            .get(format!("{base}/System/Info/Public"))
+            .send()
+            .await
+            && let Ok(info) = response.json::<Value>().await
+            && let Some(name) = info["ServerName"].as_str().filter(|s| !s.trim().is_empty())
+        {
+            return name.into();
+        }
+        fallback.into()
+    }
+
+    pub async fn initiate_quick_connect(&self, base_url: &str) -> Result<QuickConnectState> {
+        let url = format!("{}/QuickConnect/Initiate", base_url.trim_end_matches('/'));
+        let resp: Value = self
+            .http
+            .post(&url)
+            .headers(self.auth_header(ServerType::Jellyfin, None))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(QuickConnectState {
+            secret: resp["Secret"].as_str().unwrap_or("").to_string(),
+            code: resp["Code"].as_str().unwrap_or("").to_string(),
+            authenticated: resp["Authenticated"].as_bool().unwrap_or(false),
+        })
+    }
+
+    pub async fn poll_quick_connect(
+        &self,
+        base_url: &str,
+        secret: &str,
+        profile_id: &str,
+    ) -> Result<Option<ServerConnection>> {
+        let base = base_url.trim_end_matches('/');
+        let check_url = format!(
+            "{}/QuickConnect/Connect?secret={}",
+            base,
+            urlencoding(secret)
+        );
+        let check: Value = self
+            .http
+            .get(&check_url)
+            .headers(self.auth_header(ServerType::Jellyfin, None))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        if !check["Authenticated"].as_bool().unwrap_or(false) {
+            return Ok(None);
+        }
+
+        let auth_url = format!("{}/Users/AuthenticateWithQuickConnect", base);
+        let resp: Value = self
+            .http
+            .post(&auth_url)
+            .headers(self.auth_header(ServerType::Jellyfin, None))
+            .json(&json!({ "Secret": secret }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let access_token = resp["AccessToken"].as_str().unwrap_or("").to_string();
+        let user_id = resp["User"]["Id"].as_str().map(|s| s.to_string());
+        let server_id = resp["ServerId"]
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        Ok(Some(ServerConnection {
+            id: format!("jf-{}", server_id),
+            name: self.server_name(base, ServerType::Jellyfin).await,
+            server_type: ServerType::Jellyfin,
+            base_url: base.to_string(),
+            alternate_urls: Vec::new(),
+            access_token,
+            user_id,
+            machine_id: server_id,
+            is_owned: true,
+            is_online: true,
+            profile_id: profile_id.to_string(),
+        }))
+    }
+
+    async fn get_json(&self, server: &ServerConnection, path: &str) -> Result<Value> {
+        let base = server.base_url.trim_end_matches('/');
+        let url = format!("{}{}", base, path);
+        let resp = self
+            .http
+            .get(&url)
+            .headers(self.auth_header(server.server_type, Some(&server.access_token)))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        Ok(resp)
+    }
+
+    fn user_id<'a>(&self, server: &'a ServerConnection) -> Result<&'a str> {
+        server.user_id.as_deref().ok_or_else(|| CinlumError::Auth {
+            message: "Missing user_id for Jellyfin/Emby server".into(),
+        })
+    }
+
+    pub fn image_url(server: &ServerConnection, item_id: &str, image_type: &str) -> String {
+        format!(
+            "{}/Items/{}/Images/{}?maxWidth=600&api_key={}",
+            server.base_url.trim_end_matches('/'),
+            item_id,
+            image_type,
+            urlencoding(&server.access_token)
+        )
+    }
+
+    pub async fn get_libraries(&self, server: &ServerConnection) -> Result<Vec<LibrarySection>> {
+        let uid = self.user_id(server)?;
+        let json = self
+            .get_json(server, &format!("/Users/{}/Views", uid))
+            .await?;
+        let mut sections = Vec::new();
+        if let Some(items) = json["Items"].as_array() {
+            for item in items {
+                let id = item["Id"].as_str().unwrap_or("").to_string();
+                let title = item["Name"].as_str().unwrap_or("Library").to_string();
+                let ctype = item["CollectionType"].as_str().unwrap_or("");
+                let kind = match ctype {
+                    "movies" => LibraryKind::Movies,
+                    "tvshows" => LibraryKind::Shows,
+                    "music" => LibraryKind::Music,
+                    "homevideos" => LibraryKind::HomeVideos,
+                    "photos" => LibraryKind::Photos,
+                    "boxsets" => LibraryKind::Collections,
+                    "playlists" => LibraryKind::Playlists,
+                    _ => LibraryKind::Mixed,
+                };
+                sections.push(LibrarySection {
+                    id: id.clone(),
+                    server_id: server.id.clone(),
+                    server_name: server.name.clone(),
+                    server_type: server.server_type,
+                    title,
+                    kind,
+                    item_count: item["ChildCount"].as_i64().map(|n| n as i32),
+                    art_url: Some(Self::image_url(server, &id, "Primary")),
+                });
+            }
+        }
+        Ok(sections)
+    }
+
+    pub async fn get_hubs(&self, server: &ServerConnection) -> Result<Vec<Hub>> {
+        let uid = self.user_id(server)?;
+        let mut hubs = Vec::new();
+
+        let resume_path = format!(
+            "/Users/{uid}/Items/Resume?Limit=20&Fields=Overview,Genres,MediaSources,ProviderIds"
+        );
+        let next_path =
+            format!("/Shows/NextUp?UserId={uid}&Limit=20&Fields=Overview,MediaSources,ProviderIds");
+        let (resume, next) = tokio::join!(
+            self.get_json(server, &resume_path),
+            self.get_json(server, &next_path)
+        );
+        // A server can support only one feed. Don't report a successful refresh when both fail.
+        let (resume, next) = match (resume, next) {
+            (Err(err), Err(_)) => return Err(err),
+            feeds => feeds,
+        };
+        for (result, key, title, suffix) in [
+            (resume, "continue_watching", "Continue Watching", "continue"),
+            (next, "next_up", "Next Up", "nextup"),
+        ] {
+            let Ok(feed) = result else { continue };
+            let items: Vec<_> = feed["Items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| parse_jf_item(server, v))
+                .collect();
+            if !items.is_empty() {
+                hubs.push(Hub {
+                    id: format!("{}:{suffix}", server.id),
+                    title: title.into(),
+                    hub_key: key.into(),
+                    server_id: Some(server.id.clone()),
+                    items,
+                });
+            }
+        }
+
+        Ok(hubs)
+    }
+
+    pub async fn get_library_recently_added(
+        &self,
+        server: &ServerConnection,
+        library: &LibrarySection,
+    ) -> Result<Hub> {
+        let uid = self.user_id(server)?;
+        // /Latest may omit watched items depending on the user's server preferences.
+        // Recently Added is chronological; watching a movie shouldn't remove it.
+        let types = match library.kind {
+            LibraryKind::Movies => "Movie",
+            LibraryKind::Shows => "Episode",
+            LibraryKind::Music => "MusicAlbum",
+            LibraryKind::HomeVideos => "Video,Movie",
+            LibraryKind::Photos => "Photo",
+            LibraryKind::Collections => "BoxSet",
+            LibraryKind::Playlists => "Playlist",
+            LibraryKind::Mixed => "Movie,Episode,MusicAlbum,Video",
+        };
+        let path = format!(
+            "/Users/{uid}/Items?ParentId={}&Recursive=true&IncludeItemTypes={types}&SortBy=DateCreated&SortOrder=Descending&Limit=24&Fields=Overview,Genres,MediaSources,ProviderIds",
+            urlencoding(&library.id)
+        );
+        let latest = self.get_json(server, &path).await?;
+        let items = latest["Items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|value| {
+                let mut item = parse_jf_item(server, value);
+                item.library_title = Some(library.title.clone());
+                item
+            })
+            .collect();
+        let id = format!("recent_library:{}:{}", server.id, library.id);
+        Ok(Hub {
+            id: id.clone(),
+            hub_key: id,
+            server_id: Some(server.id.clone()),
+            title: format!("Recently Added · {} — {}", server.name, library.title),
+            items,
+        })
+    }
+
+    pub async fn get_library_page(
+        &self,
+        server: &ServerConnection,
+        query: &LibraryQuery,
+    ) -> Result<LibraryPage> {
+        let uid = self.user_id(server)?;
+        let parent_id = query.folder_id.as_deref().unwrap_or(&query.library_id);
+        let sort_field = match query.sort_by.as_str() {
+            "year" => "ProductionYear",
+            "rating" => "CommunityRating",
+            "added" | "addedAt" => "DateCreated",
+            "duration" => "Runtime",
+            _ => "SortName",
+        };
+        let sort_order = if query.sort_descending {
+            "Descending"
+        } else {
+            "Ascending"
+        };
+        let mut params = vec![
+            format!("ParentId={}", parent_id),
+            format!("StartIndex={}", query.offset),
+            format!("Limit={}", query.limit),
+            format!("SortBy={}", sort_field),
+            format!("SortOrder={}", sort_order),
+            "Fields=Overview,Genres,MediaSources,ProviderIds".into(),
+        ];
+        if !query.folder_mode {
+            params.push("Recursive=true".into());
+            params.push("ExcludeItemTypes=Folder,CollectionFolder".into());
+        }
+        if query.unwatched_only {
+            params.push("IsPlayed=false".into());
+        }
+        if query.favorites_only {
+            params.push("IsFavorite=true".into());
+        }
+        if let Some(g) = &query.genre {
+            params.push(format!("Genres={}", urlencoding(g)));
+        }
+        if let Some(y) = query.year {
+            params.push(format!("Years={}", y));
+        }
+        if let Some(letter) = &query.letter {
+            params.push(format!("NameStartsWith={}", urlencoding(letter)));
+        }
+
+        let path = format!("/Users/{}/Items?{}", uid, params.join("&"));
+        let json = self.get_json(server, &path).await?;
+        let items = json["Items"]
+            .as_array()
+            .map(|arr| arr.iter().map(|v| parse_jf_item(server, v)).collect())
+            .unwrap_or_default();
+        Ok(LibraryPage {
+            items,
+            total_count: json["TotalRecordCount"]
+                .as_i64()
+                .map(|n| n.max(0).min(i32::MAX as i64) as i32),
+        })
+    }
+
+    pub async fn get_detail(
+        &self,
+        server: &ServerConnection,
+        item_id: &str,
+    ) -> Result<MediaDetail> {
+        let uid = self.user_id(server)?;
+        let json = self
+            .get_json(server, &format!("/Users/{}/Items/{}", uid, item_id))
+            .await?;
+        let item = parse_jf_item(server, &json);
+
+        let versions = parse_jf_versions(server, &json);
+        let chapters = json["Chapters"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, c)| Chapter {
+                        id: i.to_string(),
+                        title: c["Name"].as_str().unwrap_or("Chapter").to_string(),
+                        start_ms: c["StartPositionTicks"].as_i64().unwrap_or(0) / 10_000,
+                        end_ms: 0,
+                        thumb_url: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut cast = Vec::new();
+        let mut directors = Vec::new();
+        if let Some(people) = json["People"].as_array() {
+            for p in people {
+                let kind = p["Type"].as_str().unwrap_or("Actor").to_string();
+                let pid = p["Id"].as_str().unwrap_or("").to_string();
+                let credit = PersonCredit {
+                    id: pid.clone(),
+                    name: p["Name"].as_str().unwrap_or("").to_string(),
+                    role: p["Role"].as_str().map(|s| s.to_string()),
+                    kind: kind.clone(),
+                    thumb_url: if pid.is_empty() {
+                        None
+                    } else {
+                        Some(Self::image_url(server, &pid, "Primary"))
+                    },
+                };
+                if kind == "Director" {
+                    directors.push(credit);
+                } else {
+                    cast.push(credit);
+                }
+            }
+        }
+
+        let children = match item.media_type {
+            MediaType::Show
+            | MediaType::Season
+            | MediaType::Artist
+            | MediaType::Album
+            | MediaType::Collection
+            | MediaType::Playlist => {
+                let path = format!(
+                    "/Users/{}/Items?ParentId={}&Fields=Overview,MediaSources,ProviderIds",
+                    uid, item_id
+                );
+                self.get_json(server, &path)
+                    .await
+                    .ok()
+                    .and_then(|j| {
+                        j["Items"]
+                            .as_array()
+                            .map(|a| a.iter().map(|v| parse_jf_item(server, v)).collect())
+                    })
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+
+        let extras = self
+            .get_json(
+                server,
+                &format!("/Users/{}/Items/{}/SpecialFeatures", uid, item_id),
+            )
+            .await
+            .ok()
+            .and_then(|j| {
+                j.as_array()
+                    .map(|a| a.iter().map(|v| parse_jf_item(server, v)).collect())
+            })
+            .unwrap_or_default();
+
+        let related = self
+            .get_json(
+                server,
+                &format!("/Items/{}/Similar?UserId={}&Limit=12", item_id, uid),
+            )
+            .await
+            .ok()
+            .and_then(|j| {
+                j["Items"]
+                    .as_array()
+                    .map(|a| a.iter().map(|v| parse_jf_item(server, v)).collect())
+            })
+            .unwrap_or_default();
+
+        Ok(MediaDetail {
+            item,
+            versions,
+            chapters,
+            markers: Vec::new(),
+            cast,
+            directors,
+            extras,
+            related,
+            children,
+            tracker_scores: Vec::new(),
+        })
+    }
+
+    pub async fn person_items(
+        &self,
+        server: &ServerConnection,
+        person: &PersonCredit,
+        resolve_name: bool,
+    ) -> Result<PersonDetail> {
+        let uid = self.user_id(server)?;
+        let mut person = person.clone();
+        if resolve_name {
+            let matches = self
+                .get_json(
+                    server,
+                    &format!("/Persons?SearchTerm={}", urlencoding(&person.name)),
+                )
+                .await?;
+            person.id = matches["Items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| {
+                    p["Name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&person.name))
+                })
+                .and_then(|p| p["Id"].as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        if person.id.is_empty() {
+            return Err(CinlumError::NotFound {
+                message: "Person is not in this library".into(),
+            });
+        }
+        let metadata = self
+            .get_json(
+                server,
+                &format!("/Users/{uid}/Items/{}", urlencoding(&person.id)),
+            )
+            .await?;
+        let items = self.get_json(server, &format!("/Users/{uid}/Items?PersonIds={}&Recursive=true&IncludeItemTypes=Movie,Series&Fields=Overview,MediaSources,ProviderIds&Limit=500",urlencoding(&person.id))).await?;
+        let all: Vec<_> = items["Items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| parse_jf_item(server, m))
+            .collect();
+        Ok(PersonDetail {
+            person,
+            biography: metadata["Overview"].as_str().map(str::to_string),
+            birthday: metadata["PremiereDate"]
+                .as_str()
+                .and_then(|d| d.get(..10))
+                .map(str::to_string),
+            birthplace: metadata["ProductionLocations"][0]
+                .as_str()
+                .map(str::to_string),
+            movies: all
+                .iter()
+                .filter(|m| m.media_type == MediaType::Movie)
+                .cloned()
+                .collect(),
+            shows: all
+                .into_iter()
+                .filter(|m| m.media_type == MediaType::Show)
+                .collect(),
+            known_for: vec![],
+        })
+    }
+
+    pub async fn search(&self, server: &ServerConnection, query: &str) -> Result<SearchResults> {
+        let uid = self.user_id(server)?;
+        let path = format!(
+            "/Users/{}/Items?SearchTerm={}&Recursive=true&Limit=40&Fields=Overview,MediaSources,ProviderIds",
+            uid,
+            urlencoding(query)
+        );
+        let json = self.get_json(server, &path).await?;
+        let mut results = SearchResults {
+            movies: vec![],
+            shows: vec![],
+            episodes: vec![],
+            music: vec![],
+            people: vec![],
+        };
+        if let Some(items) = json["Items"].as_array() {
+            for v in items {
+                if v["Type"] == "Person" {
+                    let id = v["Id"].as_str().unwrap_or("").to_string();
+                    results.people.push(PersonCredit {
+                        thumb_url: Some(Self::image_url(server, &id, "Primary")),
+                        id,
+                        name: v["Name"].as_str().unwrap_or("").to_string(),
+                        role: None,
+                        kind: "actor".into(),
+                    });
+                    continue;
+                }
+                let item = parse_jf_item(server, v);
+                match item.media_type {
+                    MediaType::Movie => results.movies.push(item),
+                    MediaType::Show => results.shows.push(item),
+                    MediaType::Episode => results.episodes.push(item),
+                    MediaType::Artist | MediaType::Album | MediaType::Track => {
+                        results.music.push(item)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn build_playback_session(
+        &self,
+        server: &ServerConnection,
+        detail: &MediaDetail,
+        version_id: Option<&str>,
+        quality: TranscodeQuality,
+    ) -> Result<PlaybackSessionInfo> {
+        let version = version_id
+            .and_then(|vid| detail.versions.iter().find(|v| v.id == vid))
+            .or_else(|| detail.versions.first());
+
+        let source_id = version
+            .map(|v| v.id.clone())
+            .unwrap_or_else(|| detail.item.id.clone());
+        let base = server.base_url.trim_end_matches('/');
+        let token = urlencoding(&server.access_token);
+
+        let hls_url = if detail.item.media_type == MediaType::Track {
+            None
+        } else {
+            let bps = quality.max_bitrate_kbps().unwrap_or(20000) * 1000;
+            // Jellyfin's HLS endpoint requires ApiKey even when legacy api_key
+            // still works for static files. Child playlists inherit this query.
+            let key = if server.server_type == ServerType::Jellyfin {
+                "ApiKey"
+            } else {
+                "api_key"
+            };
+            Some(format!(
+                "{}/Videos/{}/master.m3u8?MediaSourceId={}&VideoBitrate={}&{key}={}",
+                base,
+                detail.item.id,
+                urlencoding(&source_id),
+                bps,
+                token
+            ))
+        };
+
+        let (stream_url, is_direct_play) = if detail.item.media_type == MediaType::Track {
+            (
+                format!(
+                    "{}/Audio/{}/universal?api_key={}&Container=mp3,flac,aac,opus",
+                    base, detail.item.id, token
+                ),
+                true,
+            )
+        } else if quality == TranscodeQuality::Original {
+            (
+                format!(
+                    "{}/Videos/{}/stream?Static=true&MediaSourceId={}&api_key={}",
+                    base, detail.item.id, source_id, token
+                ),
+                true,
+            )
+        } else {
+            (hls_url.clone().unwrap_or_default(), false)
+        };
+
+        let (audio_streams, subtitle_streams) = match version {
+            Some(v) => (
+                v.streams
+                    .iter()
+                    .filter(|s| s.kind == StreamKind::Audio)
+                    .cloned()
+                    .collect(),
+                v.streams
+                    .iter()
+                    .filter(|s| s.kind == StreamKind::Subtitle)
+                    .cloned()
+                    .collect(),
+            ),
+            None => (vec![], vec![]),
+        };
+
+        Ok(PlaybackSessionInfo {
+            stream_url,
+            hls_stream_url: hls_url,
+            container: version.and_then(|v| v.container.clone()),
+            is_direct_play,
+            is_offline: false,
+            headers: vec![KeyValue {
+                key: "X-Emby-Token".into(),
+                value: server.access_token.clone(),
+            }],
+            version_id: source_id,
+            audio_streams,
+            subtitle_streams,
+            chapters: detail.chapters.clone(),
+            markers: detail.markers.clone(),
+            resume_position_ms: detail.item.view_offset_ms,
+            next_item: None,
+            scrub_bif_url: None,
+        })
+    }
+
+    pub async fn report_progress(
+        &self,
+        server: &ServerConnection,
+        item_id: &str,
+        position_ms: i64,
+        is_paused: bool,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/Sessions/Playing/Progress",
+            server.base_url.trim_end_matches('/')
+        );
+        self.http
+            .post(&url)
+            .headers(self.auth_header(server.server_type, Some(&server.access_token)))
+            .json(&json!({
+                "ItemId": item_id,
+                "PositionTicks": position_ms * 10_000,
+                "IsPaused": is_paused,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn set_watched(
+        &self,
+        server: &ServerConnection,
+        item_id: &str,
+        watched: bool,
+    ) -> Result<()> {
+        let uid = self.user_id(server)?;
+        let url = format!(
+            "{}/Users/{}/PlayedItems/{}",
+            server.base_url.trim_end_matches('/'),
+            uid,
+            item_id
+        );
+        let req = if watched {
+            self.http.post(&url)
+        } else {
+            self.http.delete(&url)
+        };
+        req.headers(self.auth_header(server.server_type, Some(&server.access_token)))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn set_favorite(
+        &self,
+        server: &ServerConnection,
+        item_id: &str,
+        favorite: bool,
+    ) -> Result<()> {
+        let uid = self.user_id(server)?;
+        let url = format!(
+            "{}/Users/{}/FavoriteItems/{}",
+            server.base_url.trim_end_matches('/'),
+            uid,
+            item_id
+        );
+        let req = if favorite {
+            self.http.post(&url)
+        } else {
+            self.http.delete(&url)
+        };
+        req.headers(self.auth_header(server.server_type, Some(&server.access_token)))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn get_instant_mix(
+        &self,
+        server: &ServerConnection,
+        item_id: &str,
+    ) -> Result<Vec<MediaItem>> {
+        let uid = self.user_id(server)?;
+        let json = self
+            .get_json(
+                server,
+                &format!("/Items/{}/InstantMix?UserId={}&Limit=50", item_id, uid),
+            )
+            .await?;
+        Ok(json["Items"]
+            .as_array()
+            .map(|a| a.iter().map(|v| parse_jf_item(server, v)).collect())
+            .unwrap_or_default())
+    }
+
+    pub async fn get_lyrics(
+        &self,
+        server: &ServerConnection,
+        item_id: &str,
+    ) -> Result<Vec<LyricsLine>> {
+        let json = self
+            .get_json(server, &format!("/Audio/{}/Lyrics", item_id))
+            .await?;
+        let mut lines = Vec::new();
+        if let Some(arr) = json["Lyrics"].as_array() {
+            for l in arr {
+                lines.push(LyricsLine {
+                    timestamp_ms: l["Start"].as_i64().map(|ticks| ticks / 10_000),
+                    text: l["Text"].as_str().unwrap_or("").to_string(),
+                });
+            }
+        }
+        Ok(lines)
+    }
+
+    pub async fn get_live_tv_channels(
+        &self,
+        server: &ServerConnection,
+    ) -> Result<Vec<LiveTvChannel>> {
+        let uid = self.user_id(server)?;
+        let json = self
+            .get_json(
+                server,
+                &format!("/LiveTv/Channels?UserId={}&AddCurrentProgram=true", uid),
+            )
+            .await?;
+        let mut channels = Vec::new();
+        if let Some(arr) = json["Items"].as_array() {
+            for ch in arr {
+                let cid = ch["Id"].as_str().unwrap_or("").to_string();
+                let current_program = ch["CurrentProgram"].as_object().map(|p| LiveTvProgram {
+                    id: p
+                        .get("Id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    channel_id: cid.clone(),
+                    title: p
+                        .get("Name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    subtitle: p
+                        .get("EpisodeTitle")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    summary: p
+                        .get("Overview")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    start_epoch: 0,
+                    end_epoch: 0,
+                    is_live: true,
+                    is_new: false,
+                    thumb_url: None,
+                });
+                channels.push(LiveTvChannel {
+                    id: cid.clone(),
+                    server_id: server.id.clone(),
+                    server_name: server.name.clone(),
+                    number: ch["Number"].as_str().unwrap_or("").to_string(),
+                    call_sign: ch["ChannelNumber"].as_str().unwrap_or("").to_string(),
+                    name: ch["Name"].as_str().unwrap_or("Channel").to_string(),
+                    thumb_url: Some(Self::image_url(server, &cid, "Primary")),
+                    is_favorite: ch["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
+                    current_program,
+                });
+            }
+        }
+        Ok(channels)
+    }
+}
+
+fn parse_jf_item(server: &ServerConnection, v: &Value) -> MediaItem {
+    let id = v["Id"].as_str().unwrap_or("").to_string();
+    let media_type = match v["Type"].as_str().unwrap_or("") {
+        "Movie" => MediaType::Movie,
+        "Series" => MediaType::Show,
+        "Season" => MediaType::Season,
+        "Episode" => MediaType::Episode,
+        "MusicArtist" => MediaType::Artist,
+        "MusicAlbum" => MediaType::Album,
+        "Audio" => MediaType::Track,
+        "BoxSet" => MediaType::Collection,
+        "Playlist" => MediaType::Playlist,
+        "Folder" => MediaType::Folder,
+        "Photo" => MediaType::Photo,
+        "TvChannel" => MediaType::Channel,
+        _ => MediaType::Unknown,
+    };
+
+    let pids = &v["ProviderIds"];
+    let external_ids = ExternalIds {
+        tmdb: pids["Tmdb"].as_str().map(|s| s.to_string()),
+        tvdb: pids["Tvdb"].as_str().map(|s| s.to_string()),
+        imdb: pids["Imdb"].as_str().map(|s| s.to_string()),
+        plex_guid: None,
+    };
+
+    let streams = v["MediaSources"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|s| s["MediaStreams"].as_array());
+
+    let video_stream = streams.and_then(|arr| arr.iter().find(|s| s["Type"] == "Video"));
+    let audio_stream = streams.and_then(|arr| arr.iter().find(|s| s["Type"] == "Audio"));
+
+    let resolution = video_stream.and_then(|vs| vs["Height"].as_i64()).map(|h| {
+        if h >= 2000 {
+            "4K".into()
+        } else if h >= 1000 {
+            "1080P".into()
+        } else if h >= 700 {
+            "720P".into()
+        } else {
+            format!("{}P", h)
+        }
+    });
+
+    let video_range = video_stream
+        .and_then(|vs| vs["VideoRangeType"].as_str())
+        .unwrap_or("");
+    let badges = MediaBadges {
+        resolution,
+        is_hdr: video_range.contains("HDR") || video_range.contains("DOVI"),
+        is_dolby_vision: video_range.contains("DOVI"),
+        audio_codec: audio_stream
+            .and_then(|a| a["Codec"].as_str())
+            .map(|s| s.to_uppercase()),
+        audio_channels: audio_stream
+            .and_then(|a| a["Channels"].as_i64())
+            .map(|ch| match ch {
+                8 => "7.1".into(),
+                6 => "5.1".into(),
+                2 => "2.0".into(),
+                n => format!("{}.0", n),
+            }),
+        is_atmos: audio_stream
+            .and_then(|a| a["DisplayTitle"].as_str())
+            .map(|s| s.to_lowercase().contains("atmos"))
+            .unwrap_or(false),
+    };
+
+    let genres = v["Genres"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let duration_ms = v["RunTimeTicks"].as_i64().unwrap_or(0) / 10_000;
+    let view_offset_ms = v["UserData"]["PlaybackPositionTicks"].as_i64().unwrap_or(0) / 10_000;
+    let is_watched = v["UserData"]["Played"].as_bool().unwrap_or(false);
+    let is_favorite = v["UserData"]["IsFavorite"].as_bool().unwrap_or(false);
+
+    MediaItem {
+        library_title: None,
+        id: id.clone(),
+        server_id: server.id.clone(),
+        server_name: server.name.clone(),
+        server_type: server.server_type,
+        media_type,
+        title: v["Name"].as_str().unwrap_or("Untitled").to_string(),
+        sort_title: v["SortName"].as_str().map(str::to_string),
+        subtitle: v["SeriesName"].as_str().map(|s| s.to_string()),
+        summary: v["Overview"].as_str().map(|s| s.to_string()),
+        tagline: v["Taglines"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string()),
+        year: v["ProductionYear"].as_i64().map(|n| n as i32),
+        content_rating: v["OfficialRating"].as_str().map(|s| s.to_string()),
+        rating: v["CommunityRating"].as_f64(),
+        audience_rating: v["CriticRating"].as_f64().map(|n| n / 10.0),
+        duration_ms,
+        view_offset_ms,
+        is_watched,
+        is_favorite,
+        thumb_url: Some(JellyfinClient::image_url(server, &id, "Primary")),
+        art_url: v["BackdropImageTags"]
+            .as_array()
+            .filter(|tags| !tags.is_empty())
+            .map(|_| JellyfinClient::image_url(server, &id, "Backdrop")),
+        clear_logo_url: Some(JellyfinClient::image_url(server, &id, "Logo")),
+        parent_id: v["SeasonId"]
+            .as_str()
+            .or_else(|| v["AlbumId"].as_str())
+            .map(|s| s.to_string()),
+        parent_title: v["SeasonName"]
+            .as_str()
+            .or_else(|| v["Album"].as_str())
+            .map(|s| s.to_string()),
+        grandparent_id: v["SeriesId"].as_str().map(|s| s.to_string()),
+        grandparent_title: v["SeriesName"].as_str().map(|s| s.to_string()),
+        index_number: v["IndexNumber"].as_i64().map(|n| n as i32),
+        parent_index_number: v["ParentIndexNumber"].as_i64().map(|n| n as i32),
+        child_count: v["ChildCount"].as_i64().map(|n| n as i32),
+        leaf_count: v["RecursiveItemCount"].as_i64().map(|n| n as i32),
+        viewed_leaf_count: None,
+        studio: v["Studios"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|s| s["Name"].as_str())
+            .map(|s| s.to_string()),
+        genres,
+        badges,
+        external_ids,
+        added_at: None,
+        alternate_copies: Vec::new(),
+    }
+}
+
+fn parse_jf_versions(_server: &ServerConnection, v: &Value) -> Vec<MediaVersion> {
+    let mut versions = Vec::new();
+    if let Some(sources) = v["MediaSources"].as_array() {
+        for src in sources {
+            let sid = src["Id"].as_str().unwrap_or("").to_string();
+            let streams = src["MediaStreams"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            let kind = match s["Type"].as_str().unwrap_or("") {
+                                "Video" => StreamKind::Video,
+                                "Audio" => StreamKind::Audio,
+                                "Subtitle" => StreamKind::Subtitle,
+                                _ => return None,
+                            };
+                            let idx = s["Index"].as_i64().unwrap_or(0) as i32;
+                            Some(MediaStream {
+                                id: idx.to_string(),
+                                index: idx,
+                                kind,
+                                codec: s["Codec"].as_str().unwrap_or("").to_string(),
+                                display_title: s["DisplayTitle"]
+                                    .as_str()
+                                    .unwrap_or("Stream")
+                                    .to_string(),
+                                language: s["Language"].as_str().map(|x| x.to_string()),
+                                language_code: s["Language"].as_str().map(|x| x.to_string()),
+                                is_default: s["IsDefault"].as_bool().unwrap_or(false),
+                                is_forced: s["IsForced"].as_bool().unwrap_or(false),
+                                is_selected: s["IsDefault"].as_bool().unwrap_or(false),
+                                is_external: s["IsExternal"].as_bool().unwrap_or(false),
+                                external_url: None,
+                                bitrate: s["BitRate"].as_i64(),
+                                channels: s["Channels"].as_i64().map(|n| n as i32),
+                                width: s["Width"].as_i64().map(|n| n as i32),
+                                height: s["Height"].as_i64().map(|n| n as i32),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            versions.push(MediaVersion {
+                id: sid.clone(),
+                part_id: sid,
+                part_key: None,
+                title: src["Name"].as_str().unwrap_or("Default").to_string(),
+                file_path: src["Path"].as_str().map(|s| s.to_string()),
+                container: src["Container"].as_str().map(|s| s.to_string()),
+                size_bytes: src["Size"].as_i64(),
+                bitrate: src["Bitrate"].as_i64(),
+                video_resolution: None,
+                video_codec: None,
+                audio_codec: None,
+                audio_channels: None,
+                streams,
+            });
+        }
+    }
+    versions
+}

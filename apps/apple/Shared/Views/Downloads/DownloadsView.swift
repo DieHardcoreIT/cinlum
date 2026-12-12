@@ -1,0 +1,192 @@
+import SwiftUI
+
+struct DownloadsView: View {
+    @EnvironmentObject private var appState: AppState
+    @State private var selectedTab = 0
+
+    private var accentColor: Color {
+        CinlumTheme.accent(from: appState.settings.accentHex)
+    }
+
+    private var surfaceColor: Color {
+        CinlumTheme.surface(for: appState.settings.themeMode)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            #if os(iOS)
+            Picker("Downloads", selection: $selectedTab) {
+                Text("Downloads (\(appState.downloads.count))").tag(0)
+                Text("Sync Rules (\(appState.syncRules.count))").tag(1)
+            }
+            .pickerStyle(.segmented).padding(.horizontal, 20).padding(.vertical, 12)
+            #else
+            HStack(spacing: 12) {
+                Text("Downloads & Offline")
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    tabPill("Downloads (\(appState.downloads.count))", active: selectedTab == 0) { selectedTab = 0 }
+                    tabPill("Sync Rules (\(appState.syncRules.count))", active: selectedTab == 1) { selectedTab = 1 }
+                }
+
+                Button {
+                    Task {
+                        _ = try? await appState.engine.syncOfflineWatchStates()
+                        appState.refreshLocalState()
+                    }
+                } label: {
+                    Label("Sync Watch State", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(surfaceColor, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.08), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, CinlumLayout.inset)
+            .padding(.vertical, 14)
+
+            #endif
+            Divider().opacity(0.25)
+
+            if selectedTab == 0 {
+                if appState.downloads.isEmpty {
+                    ContentUnavailableView(
+                        "No Offline Downloads",
+                        systemImage: "arrow.down.circle",
+                        description: Text("Download movies, episodes, or albums from any detail page to watch or listen offline.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(appState.downloads, id: \.id) { dl in
+                                HStack(spacing: 14) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(dl.title).font(.headline)
+                                        HStack(spacing: 8) {
+                                            Text(String(describing: dl.status).capitalized)
+                                                .font(.caption.bold())
+                                                .foregroundStyle(dl.status == .completed ? .green : .secondary)
+                                            if dl.totalBytes > 0 {
+                                                Text("\(formatBytes(dl.downloadedBytes)) / \(formatBytes(dl.totalBytes))")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        if dl.status == .downloading || dl.status == .queued {
+                                            ProgressView(value: dl.progress).frame(maxWidth: 280)
+                                        }
+                                        if let err = dl.errorMessage {
+                                            Text(err).font(.caption).foregroundStyle(.red)
+                                        }
+                                    }
+                                    Spacer()
+                                    if dl.status == .completed {
+                                        Button("Play Offline", systemImage: "play.fill") {
+                                            Task { await appState.launchPlayback(serverId: dl.serverId, itemId: dl.itemId) }
+                                        }
+                                        .cinlumProminent()
+                                        .tint(accentColor)
+                                    } else if dl.status == .downloading {
+                                        Button("Pause") {
+                                            appState.engine.pauseDownload(downloadId: dl.id)
+                                            appState.refreshLocalState()
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                    Button(role: .destructive) {
+                                        try? appState.engine.deleteDownload(downloadId: dl.id)
+                                        appState.refreshLocalState()
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(.red.opacity(0.85))
+                                            .padding(8)
+                                            .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(14)
+                                .background(surfaceColor, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.07)))
+                            }
+                        }
+                        .padding(28)
+                    }
+                }
+            } else {
+                if appState.syncRules.isEmpty {
+                    ContentUnavailableView(
+                        "No Sync Rules",
+                        systemImage: "arrow.triangle.2.circlepath.circle",
+                        description: Text("Create automatic download sync rules from any TV show's detail page.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(appState.syncRules, id: \.id) { rule in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(rule.title).font(.headline)
+                                        Text("Keep \(rule.keepUnwatchedCount) unwatched • Specials: \(rule.includeSpecials ? "Included" : "Excluded")")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        try? appState.engine.removeSyncRule(ruleId: rule.id)
+                                        appState.refreshLocalState()
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(.red.opacity(0.85))
+                                            .padding(8)
+                                            .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(14)
+                                .background(surfaceColor, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.07)))
+                            }
+                        }
+                        .padding(28)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(CinlumTheme.background(for: appState.settings.themeMode))
+        #if os(iOS)
+        .navigationTitle("Downloads")
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Sync Watch State", systemImage: "arrow.triangle.2.circlepath") {
+                    Task {
+                        _ = try? await appState.engine.syncOfflineWatchStates()
+                        appState.refreshLocalState()
+                    }
+                }
+            }
+        }
+        #endif
+        .onAppear { appState.refreshLocalState() }
+    }
+
+    private func tabPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? .black : .secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(active ? accentColor : surfaceColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(active ? .clear : .white.opacity(0.08), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}

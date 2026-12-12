@@ -1,0 +1,1089 @@
+import SwiftUI
+import AVFoundation
+
+struct VideoPlayerOverlayView: View {
+    let item: MediaItem
+    let session: PlaybackSessionInfo
+    let detail: MediaDetail?
+
+    @EnvironmentObject private var appState: AppState
+    @StateObject private var player = VideoPlayerEngine()
+
+    @State private var showControls = true
+    @State private var scrubbingMs: Double?
+    @State private var hideTask: Task<Void, Never>?
+    @State private var showTracksPopover = false
+    @State private var showChaptersPopover = false
+    @State private var showSettingsPopover = false
+    @State private var showFileInfoSheet = false
+    @State private var showSubtitleSearchSheet = false
+    @State private var subtitleMessage: String?
+    @State private var subtitleQuery = ""
+    @State private var subtitleResults: [SubtitleSearchResult] = []
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            // Ambient lighting glow when enabled
+            if appState.settings.ambientLighting {
+                RadialGradient(
+                    colors: [CinlumTheme.accent(from: appState.settings.accentHex).opacity(0.28), .clear],
+                    center: .center,
+                    startRadius: 120,
+                    endRadius: 680
+                )
+                .ignoresSafeArea()
+            }
+
+            Group {
+                #if os(macOS)
+                if player.usesMpvBackend {
+                    MpvVideoSurfaceView(mpvLayer: player.mpvBackend.glLayer)
+                } else {
+                    NativeVideoSurfaceView(player: player.avPlayer, zoom: player.videoZoom)
+                }
+                #elseif os(iOS)
+                if player.audioOnly {
+                    VStack(spacing: 12) {
+                        Image(systemName: "waveform").font(.largeTitle)
+                        Text("Audio only").font(.headline)
+                    }.foregroundStyle(.secondary).offset(y: -90)
+                } else if player.usesMpvBackend {
+                    MobileVideoSurface(layer: player.mpvBackend.layer)
+                } else {
+                    NativeVideoSurfaceView(player: player.avPlayer, fit: player.videoFit)
+                        .scaleEffect(player.videoZoom)
+                        .clipped()
+                }
+                #else
+                NativeVideoSurfaceView(player: player.avPlayer, fit: player.videoFit)
+                    .scaleEffect(player.videoZoom)
+                    .clipped()
+                #endif
+            }
+            .ignoresSafeArea()
+            #if os(iOS)
+            .allowsHitTesting(false)
+            #endif
+            #if os(tvOS)
+            .focusable(!showControls)
+            .onMoveCommand { direction in
+                if direction == .left { player.seekRelative(seconds: -10) }
+                if direction == .right { player.seekRelative(seconds: 10) }
+                showControls = true
+                scheduleControlsHide()
+            }
+            #endif
+            #if !os(iOS)
+            .onTapGesture { toggleControls() }
+            .onTapGesture(count: 2) {
+                PlatformWindow.toggleFullscreen()
+            }
+            #endif
+            #if os(macOS)
+            .gesture(
+                MagnificationGesture()
+                    .onChanged { scale in
+                        player.setZoom(scale)
+                    }
+            )
+            #endif
+
+            #if os(iOS)
+            PlayerTouchSurface(player: player, tap: toggleControls,
+                seek: { seekFromControls(to: player.currentTimeMs + $0) },
+                touching: { active in
+                    if active { hideTask?.cancel() } else { scheduleControlsHide() }
+                })
+                .ignoresSafeArea()
+            #endif
+
+            // Buffering / Error indicator
+            if let err = player.playbackError {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.yellow)
+                    Text("Playback Error")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(err)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: CinlumLayout.tv(420, 1000))
+                    if !player.usesMpvBackend {
+                        Button("Try Again") { player.retryPlayback() }
+                            .cinlumProminent()
+                    }
+                    Button("Close Player") {
+                        player.stop()
+                        appState.closeVideoPlayer()
+                    }
+                    .cinlumProminent()
+                }
+                .padding(24)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
+            } else if player.isBuffering {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
+            }
+
+            // OSD Toast
+            if let toast = player.osdToast {
+                VStack {
+                    Text(toast)
+                        .font(.system(size: CinlumLayout.tv(13, 26), weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 76)
+                    Spacer()
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+
+            // Skip Intro / Credits pill
+            if let marker = player.activeMarker, player.playbackError == nil {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            player.skipActiveMarker()
+                        } label: {
+                            Label(
+                                player.autoSkipCountdown.map { "\(marker.kind.skipLabel) (\($0))" } ?? marker.kind.skipLabel,
+                                systemImage: "forward.end.fill"
+                            )
+                            .font(.system(size: CinlumLayout.tv(14, 28), weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(.white, in: Capsule())
+                            .shadow(radius: 10)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 32)
+                        .padding(.bottom, showControls ? 130 : 36)
+                        if player.autoSkipCountdown != nil {
+                            Button("Keep Watching") { player.dismissSkipMarker() }
+                                #if !os(tvOS)
+                                .buttonStyle(.plain).foregroundStyle(.white)
+                                #endif
+                                .padding(.trailing, 32).padding(.bottom, showControls ? 130 : 36)
+                        }
+                    }
+                }
+                .zIndex(20)
+            }
+
+            // Controls HUD
+            if showControls && player.playbackError == nil {
+                #if os(iOS)
+                phoneControls
+                #else
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+                    bottomBar
+                }
+                .background(
+                    VStack {
+                        #if os(tvOS)
+                        LinearGradient(colors: [.black.opacity(0.90), .black.opacity(0.68), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 270)
+                        Spacer()
+                        LinearGradient(colors: [.clear, .black.opacity(0.70), .black.opacity(0.95)], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 375)
+                        #else
+                        LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 110)
+                        Spacer()
+                        LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 150)
+                        #endif
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                )
+                .transition(.opacity)
+                #endif
+            }
+        }
+        #if os(iOS)
+        .statusBarHidden(!showControls)
+        .persistentSystemOverlays(showControls ? .automatic : .hidden)
+        .cinlumPopoverOrSheet(isPresented: $showTracksPopover) { nativeTracks }
+        .cinlumPopoverOrSheet(isPresented: $showSettingsPopover) { playbackSettingsPopover }
+        .cinlumPopoverOrSheet(isPresented: $showChaptersPopover) { chaptersPopover }
+        .onChange(of: player.isPlaying) { _, playing in
+            UIApplication.shared.isIdleTimerDisabled = playing
+            if !playing { showControls = true }
+            scheduleControlsHide()
+        }
+        .onChange(of: player.isBuffering) { _, _ in scheduleControlsHide() }
+        .onChange(of: showTracksPopover || showSettingsPopover || showChaptersPopover || showFileInfoSheet || showSubtitleSearchSheet) { _, _ in scheduleControlsHide() }
+        .environment(\.colorScheme, .dark)
+        #endif
+        .onAppear {
+            var initial = session
+            var settings = appState.settings
+            #if os(iOS)
+            UIApplication.shared.isIdleTimerDisabled = true
+            if settings.rememberTracksPerTitle,
+               let pref = try? appState.engine.getScopedTrackPref(itemKey: trackKey) {
+                if initial.audioStreams.contains(where: { $0.id == pref.audioStreamId }) {
+                    for i in initial.audioStreams.indices {
+                        initial.audioStreams[i].isSelected = initial.audioStreams[i].id == pref.audioStreamId
+                    }
+                }
+                if pref.subtitleStreamId == nil || initial.subtitleStreams.contains(where: { $0.id == pref.subtitleStreamId }) {
+                    for i in initial.subtitleStreams.indices {
+                        initial.subtitleStreams[i].isSelected = initial.subtitleStreams[i].id == pref.subtitleStreamId
+                    }
+                }
+                settings.playbackDefaults.audioDelayMs = pref.audioDelayMs
+                settings.playbackDefaults.subtitleDelayMs = pref.subtitleDelayMs
+            }
+            #endif
+            player.load(
+                session: initial,
+                settings: settings,
+                version: detail?.versions.first { $0.id == session.versionId },
+                isEpisode: item.mediaType == .episode,
+                durationMs: item.durationMs,
+                onProgress: { pos, dur, state in
+                    Task {
+                        try? await appState.engine.reportProgress(
+                            serverId: item.serverId,
+                            itemId: item.id,
+                            positionMs: pos,
+                            durationMs: dur,
+                            state: state
+                        )
+                    }
+                },
+                onEnded: {
+                    if appState.settings.autoPlayNext, let next = session.nextItem {
+                        Task {
+                            await appState.launchPlayback(serverId: next.serverId, itemId: next.id, item: next)
+                        }
+                    }
+                }
+            )
+            scheduleControlsHide()
+        }
+        .onChange(of: appState.settings) { _, settings in player.updateSettings(settings) }
+        .task {
+            // Poll Open Watch Party remote sync events while playing
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let wt = appState.watchTogetherState, wt.isConnected else { continue }
+                let events = appState.engine.wtDrainEvents()
+                for ev in events {
+                    switch ev.kind {
+                    case "play":
+                        if let pos = ev.positionMs, abs(pos - player.currentTimeMs) > 1500 {
+                            player.seek(toMs: pos + wt.localOffsetMs)
+                        }
+                        if !player.isPlaying { player.togglePlayPause() }
+                        if let who = ev.peerName { player.showToast("\(who) resumed playback") }
+                    case "pause":
+                        if let pos = ev.positionMs, abs(pos - player.currentTimeMs) > 1500 {
+                            player.seek(toMs: pos + wt.localOffsetMs)
+                        }
+                        if player.isPlaying { player.togglePlayPause() }
+                        if let who = ev.peerName { player.showToast("\(who) paused playback") }
+                    case "seek":
+                        if let pos = ev.positionMs {
+                            player.seek(toMs: pos + wt.localOffsetMs)
+                        }
+                        if let who = ev.peerName { player.showToast("\(who) seeked") }
+                    case "rate":
+                        if let r = ev.rate { player.setSpeed(r) }
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            if player.isPlaying { player.togglePlayPause() }
+        }
+        #endif
+        .onDisappear {
+            #if os(iOS)
+            UIApplication.shared.isIdleTimerDisabled = false
+            #endif
+            hideTask?.cancel()
+            player.stop()
+        }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            player.stop()
+        }
+        .onContinuousHover { _ in
+            if !showControls {
+                withAnimation(.easeOut(duration: 0.2)) { showControls = true }
+            }
+            scheduleControlsHide()
+        }
+        #endif
+        .sheet(isPresented: $showFileInfoSheet) {
+            FileInfoSheetView(item: item, detail: detail, session: session, backend: player.backendName, usingHLS: player.usingHLS)
+        }
+        .sheet(isPresented: $showSubtitleSearchSheet) {
+            onlineSubtitleSheet
+        }
+        #if os(tvOS)
+        .onPlayPauseCommand {
+            togglePlayback()
+            showControls = true
+            scheduleControlsHide()
+        }
+        .onExitCommand { appState.closeVideoPlayer() }
+        #else
+        .focusable()
+        .onKeyPress(.space) { player.togglePlayPause(); return .handled }
+        .onKeyPress(.leftArrow) { player.seekRelative(seconds: -10); return .handled }
+        .onKeyPress(.rightArrow) { player.seekRelative(seconds: 10); return .handled }
+        .onKeyPress(.upArrow) { player.setVolume(player.volume + 0.1); return .handled }
+        .onKeyPress(.downArrow) { player.setVolume(player.volume - 0.1); return .handled }
+        .onKeyPress(.escape) { appState.closeVideoPlayer(); return .handled }
+        #endif
+    }
+
+    #if os(iOS)
+    private var phoneControls: some View {
+        ZStack {
+            LinearGradient(colors: [.black.opacity(0.8), .black.opacity(0.28), .black.opacity(0.28), .black.opacity(0.8)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea().allowsHitTesting(false)
+            if !player.isBuffering {
+                transportControls
+                    .shadow(color: .black.opacity(0.8), radius: 5)
+            }
+            VStack {
+                HStack(spacing: 10) {
+                    Button { appState.closeVideoPlayer() } label: {
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
+                            .background(.black.opacity(0.42), in: Circle())
+                    }.accessibilityLabel("Close Player")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.headline)
+                        if let room = appState.watchTogetherState, room.isConnected {
+                            Label(room.formattedCode, systemImage: "person.2.fill").font(.caption)
+                        } else if let episode = item.episodeContext ?? item.grandparentTitle {
+                            Text(episode).font(.caption).foregroundStyle(.white.opacity(0.85))
+                        }
+                    }.lineLimit(1)
+                    Spacer(minLength: 0)
+                    Menu {
+                        Button(player.isMuted ? "Unmute" : "Mute", systemImage: player.isMuted ? "speaker.wave.2" : "speaker.slash") {
+                            player.toggleMute()
+                        }
+                        if let next = session.nextItem {
+                            Button("Next: \(next.title)", systemImage: "forward.end.fill") {
+                                Task { await appState.launchPlayback(serverId: next.serverId, itemId: next.id, item: next) }
+                            }
+                        }
+                        Button("Stream Info", systemImage: "info.circle") { showFileInfoSheet = true }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+                            .background(.black.opacity(0.42), in: Circle())
+                    }
+                    .accessibilityLabel("More playback options")
+                    .simultaneousGesture(TapGesture().onEnded { scheduleControlsHide() })
+                }
+                Spacer()
+                let ms = Int64(scrubbingMs ?? Double(player.currentTimeMs))
+                HStack(spacing: 12) {
+                    Text(formatDurationMs(ms))
+                    Slider(value: Binding(get: { Double(ms) }, set: { scrubbingMs = $0 }),
+                           in: 0...max(1, Double(player.durationMs))) { editing in
+                        if editing { hideTask?.cancel() }
+                        else if let target = scrubbingMs {
+                            seekFromControls(to: Int64(target))
+                            scrubbingMs = nil
+                        }
+                    }
+                    .accessibilityLabel("Playback position")
+                    .accessibilityValue(formatDurationMs(ms))
+                    .disabled(player.durationMs <= 0 || player.isBuffering)
+                    .tint(.white)
+                    Text("−\(formatDurationMs(max(0, player.durationMs - ms)))")
+                }
+                .font(.caption.monospacedDigit().weight(.medium))
+                .padding(.horizontal, 4)
+                quickControls
+            }
+            .padding(.horizontal, 18).padding(.vertical, 8)
+        }
+        .buttonStyle(.plain).foregroundStyle(.white).transition(.opacity)
+    }
+
+    private var quickControls: some View {
+        HStack(spacing: 0) {
+            Button {
+                let reset = player.videoFit != .fit || player.videoZoom != 1
+                player.videoFit = reset ? .fit : .fill
+                player.setZoom(1, notify: false)
+                player.showToast(reset ? "Fit" : "Fill")
+                scheduleControlsHide()
+            } label: {
+                Image(systemName: player.videoFit == .fit && player.videoZoom == 1
+                    ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel(player.videoFit == .fit && player.videoZoom == 1 ? "Fill screen" : "Reset to fit")
+            Spacer()
+            Menu {
+                ForEach([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2.0], id: \.self) { speed in
+                    Button(String(format: "%g×", speed)) { setSpeed(speed) }
+                }
+            } label: {
+                Text(String(format: "%g×", player.playbackSpeed)).font(.subheadline.bold().monospacedDigit())
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }.accessibilityLabel("Playback speed")
+            if !player.currentChapters.isEmpty {
+                Spacer()
+                Button { showChaptersPopover = true } label: {
+                    Image(systemName: "list.bullet.rectangle").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Chapters")
+            }
+            Spacer()
+            Button { showTracksPopover = true } label: {
+                Image(systemName: "captions.bubble").frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("Audio and subtitles")
+            Spacer()
+            Button { showSettingsPopover = true } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(Rectangle())
+            }.accessibilityLabel("Playback settings")
+        }.font(.title3).frame(maxWidth: 480)
+    }
+
+    private func setSpeed(_ speed: Double) {
+        player.setSpeed(speed)
+        if let room = appState.watchTogetherState, room.isConnected, room.canControl {
+            appState.engine.wtSetRate(rate: speed)
+        }
+        scheduleControlsHide()
+    }
+
+    private var trackKey: String { "\(item.serverId)::\(item.id)::\(session.versionId)" }
+
+    private func rememberTracks() {
+        guard appState.settings.rememberTracksPerTitle else { return }
+        try? appState.engine.saveScopedTrackPref(pref: ScopedTrackPref(itemKey: trackKey,
+            audioStreamId: player.selectedAudioId, subtitleStreamId: player.selectedSubtitleId,
+            audioDelayMs: player.audioDelayMs, subtitleDelayMs: player.subtitleDelayMs))
+    }
+
+    private func trackChoice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            rememberTracks()
+        } label: {
+            HStack {
+                Text(title).multilineTextAlignment(.leading)
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var nativeTracks: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Audio").font(.headline)
+            if player.usesMpvBackend && !session.audioStreams.isEmpty {
+                ForEach(Array(session.audioStreams.filter { !$0.isExternal }.enumerated()), id: \.element.id) { index, stream in
+                    trackChoice(stream.displayTitle, selected: player.selectedAudioId == stream.id) {
+                        player.selectAudioStream(stream, ordinal: index)
+                    }
+                }
+            } else if let group = player.avAudio { trackOptions(group, audio: true) }
+            else { Text("Default audio").foregroundStyle(.secondary) }
+            Divider()
+            Text("Subtitles").font(.headline)
+            if player.usesMpvBackend && !session.subtitleStreams.isEmpty {
+                trackChoice("Off", selected: player.selectedSubtitleId == nil) {
+                    player.selectSubtitleStream(nil, ordinal: nil)
+                }
+                ForEach(session.subtitleStreams.filter { !$0.isExternal || $0.externalUrl != nil }, id: \.id) { stream in
+                    trackChoice(stream.displayTitle, selected: player.selectedSubtitleId == stream.id) {
+                        player.selectSubtitleStream(stream, ordinal: nil)
+                    }
+                }
+            } else if let group = player.avSubtitles { trackOptions(group) }
+            else { Text("No subtitles in this stream").foregroundStyle(.secondary) }
+            if !session.isOffline {
+                Button("Search Online") {
+                    showTracksPopover = false
+                    showSubtitleSearchSheet = true
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding()
+    }
+
+    @ViewBuilder private func trackOptions(_ group: AVMediaSelectionGroup, audio: Bool = false) -> some View {
+        let selected = player.avPlayer.currentItem?.currentMediaSelection.selectedMediaOption(in: group)
+        if !audio && group.allowsEmptySelection {
+            Button { player.selectAVTrack(nil, in: group) } label: {
+                HStack { Text("Off"); Spacer(); if selected == nil { Image(systemName: "checkmark") } }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+        }
+        ForEach(group.options, id: \.self) { option in
+            Button { player.selectAVTrack(option, in: group) } label: {
+                let name = audio && group.options.count == 1 && option.locale == nil ? "Default audio" : option.displayName
+                HStack { Text(name); Spacer(); if selected == option { Image(systemName: "checkmark") } }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+        }
+    }
+    #else
+    private var topBar: some View {
+        HStack(spacing: CinlumLayout.tv(14, 40)) {
+            Button {
+                player.stop()
+                appState.closeVideoPlayer()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: CinlumLayout.tv(16, 30), weight: .bold))
+                    .frame(width: CinlumLayout.tv(36, 68), height: CinlumLayout.tv(36, 68))
+                    #if !os(tvOS)
+                    .background(.ultraThinMaterial, in: Circle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: CinlumLayout.tv(16, 30), weight: .bold))
+                    .foregroundStyle(.white)
+                if let sub = item.episodeContext ?? item.grandparentTitle ?? item.subtitle {
+                    Text(sub)
+                        .font(.system(size: CinlumLayout.tv(12, 23)))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+            }
+
+            Spacer()
+
+            if let wt = appState.watchTogetherState, wt.isConnected {
+                Label("Watch Together • \(wt.formattedCode)", systemImage: "person.2.fill")
+                    .font(.system(size: CinlumLayout.tv(12, 23), weight: .semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.indigo.opacity(0.8), in: Capsule())
+            }
+
+            Button {
+                showFileInfoSheet = true
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: CinlumLayout.tv(16, 30)))
+                    .frame(width: CinlumLayout.tv(34, 64), height: CinlumLayout.tv(34, 64))
+                    #if !os(tvOS)
+                    .background(.ultraThinMaterial, in: Circle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .help("File & Stream Info")
+
+            #if os(macOS)
+            Button {
+                PlatformWindow.toggleFullscreen()
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: CinlumLayout.tv(14, 28)))
+                    .frame(width: CinlumLayout.tv(34, 64), height: CinlumLayout.tv(34, 64))
+                    #if !os(tvOS)
+                    .background(.ultraThinMaterial, in: Circle())
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .help("Toggle Fullscreen")
+            #endif
+        }
+        #if !os(tvOS)
+        .foregroundStyle(.white)
+        #endif
+        .padding(.horizontal, 24)
+        .padding(.top, 12)
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 12) {
+            // Scrub bar
+            HStack(spacing: 12) {
+                Text(formatDurationMs(player.currentTimeMs))
+                    .font(.system(size: CinlumLayout.tv(12, 23), design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: CinlumLayout.tv(60, 125), alignment: .trailing)
+
+                CinlumSlider(
+                    value: Binding(
+                        get: { Double(player.currentTimeMs) },
+                        set: { newVal in
+                            let ms = Int64(newVal)
+                            player.seek(toMs: ms)
+                            if let wt = appState.watchTogetherState, wt.isConnected, wt.canControl {
+                                appState.engine.wtSeek(positionMs: ms)
+                            }
+                        }
+                    ),
+                    range: 0...max(1, Double(player.durationMs))
+                )
+                .tint(CinlumTheme.accent(from: appState.settings.accentHex))
+
+                Text("-\(formatDurationMs(max(0, player.durationMs - player.currentTimeMs)))")
+                    .font(.system(size: CinlumLayout.tv(12, 23), design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: CinlumLayout.tv(66, 140), alignment: .leading)
+            }
+
+            HStack(spacing: 18) {
+                volumeControls
+                Spacer()
+                transportControls
+                Spacer()
+                secondaryControls
+            }
+            #if !os(tvOS)
+            .foregroundStyle(.white)
+            #endif
+        }
+        .padding(.horizontal, CinlumLayout.inset)
+        .padding(.bottom, 24)
+    }
+
+    private var volumeControls: some View {
+        HStack(spacing: 6) {
+            Button(action: player.toggleMute) {
+                Image(systemName: player.isMuted || player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            }
+            .buttonStyle(.plain)
+            CinlumSlider(value: Binding(get: { player.volume }, set: { player.setVolume($0) }), range: 0...1)
+                .frame(width: 84)
+                .tint(.white)
+        }
+    }
+
+    #endif
+
+    private var transportControls: some View {
+        HStack(spacing: 22) {
+            Button { seekFromControls(to: player.currentTimeMs - 10_000) } label: {
+                Image(systemName: "gobackward.10").font(.system(size: CinlumLayout.tv(23, 36)))
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back 10 seconds")
+
+            Button {
+                togglePlayback()
+            } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: CinlumLayout.tv(24, 44)))
+                    .frame(width: CinlumLayout.tv(48, 90), height: CinlumLayout.tv(48, 90))
+                    .background(.white, in: Circle())
+                    .foregroundStyle(.black)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
+
+            Button { seekFromControls(to: player.currentTimeMs + 10_000) } label: {
+                Image(systemName: "goforward.10").font(.system(size: CinlumLayout.tv(23, 36)))
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Forward 10 seconds")
+
+            #if !os(iOS)
+            if let next = session.nextItem {
+                Button {
+                    Task { await appState.launchPlayback(serverId: next.serverId, itemId: next.id, item: next) }
+                } label: {
+                    Image(systemName: "forward.end.fill").font(.system(size: CinlumLayout.tv(18, 34)))
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Next: \(next.title)")
+            }
+            #endif
+        }
+    }
+
+    #if !os(iOS)
+    private var secondaryControls: some View {
+        HStack(spacing: 4) {
+            if !player.currentChapters.isEmpty {
+                Button { showChaptersPopover.toggle() } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .cinlumPopoverOrSheet(isPresented: $showChaptersPopover) { chaptersPopover }
+            }
+
+            Button { showTracksPopover.toggle() } label: {
+                Image(systemName: "captions.bubble")
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .cinlumPopoverOrSheet(isPresented: $showTracksPopover) { tracksPopover }
+
+            Button { showSettingsPopover.toggle() } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Playback Settings")
+            .cinlumPopoverOrSheet(isPresented: $showSettingsPopover) { playbackSettingsPopover }
+        }
+        .font(.system(size: CinlumLayout.tv(16, 30)))
+    }
+
+    #endif
+
+    private var chaptersPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Chapters").font(.headline).padding(.bottom, 4)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(player.currentChapters, id: \.id) { ch in
+                        Button {
+                            seekFromControls(to: ch.startMs)
+                            showChaptersPopover = false
+                        } label: {
+                            HStack {
+                                Text(ch.title).lineLimit(1)
+                                Spacer()
+                                Text(formatDurationMs(ch.startMs))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding()
+        .frame(width: CinlumLayout.tv(280, 760), height: CinlumLayout.tv(320, 670))
+    }
+
+    #if !os(iOS)
+    private var tracksPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Audio Tracks").font(.headline)
+            ForEach(Array(session.audioStreams.enumerated()), id: \.element.id) { idx, stream in
+                Button {
+                    player.selectAudioStream(stream, ordinal: idx)
+                } label: {
+                    HStack {
+                        Image(systemName: player.selectedAudioId == stream.id ? "checkmark" : "")
+                            .frame(width: 16)
+                        Text(stream.displayTitle).lineLimit(1)
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            Divider()
+            HStack {
+                Text("Subtitles").font(.headline)
+                Spacer()
+                Button("Search Online") {
+                    showTracksPopover = false
+                    showSubtitleSearchSheet = true
+                }
+                .font(.caption)
+            }
+            Button {
+                player.selectSubtitleStream(nil, ordinal: nil)
+            } label: {
+                HStack {
+                    Image(systemName: player.selectedSubtitleId == nil ? "checkmark" : "").frame(width: 16)
+                    Text("Off")
+                    Spacer()
+                }
+            }
+            .buttonStyle(.plain)
+            ForEach(Array(session.subtitleStreams.enumerated()), id: \.element.id) { idx, stream in
+                Button {
+                    player.selectSubtitleStream(stream, ordinal: idx)
+                } label: {
+                    HStack {
+                        Image(systemName: player.selectedSubtitleId == stream.id ? "checkmark" : "")
+                            .frame(width: 16)
+                        Text(stream.displayTitle).lineLimit(1)
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding()
+        .cinlumSheetSize(width: CinlumLayout.tv(300, 800))
+    }
+
+    #endif
+
+    private var playbackSettingsPopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            #if os(iOS)
+            Text("Playback").font(.title2.bold())
+            Picker("Video fit", selection: $player.videoFit) {
+                Text("Fit").tag(VideoFit.fit)
+                Text("Fill").tag(VideoFit.fill)
+                Text("Stretch").tag(VideoFit.stretch)
+            }.pickerStyle(.segmented)
+            HStack {
+                Text("Zoom").font(.headline)
+                Spacer()
+                Text("\(Int((player.videoZoom * 100).rounded()))%").monospacedDigit()
+                Button("Reset") {
+                    player.setZoom(1, notify: false)
+                    player.videoFit = .fit
+                }
+            }
+            Slider(value: Binding(get: { player.videoZoom }, set: { player.setZoom($0, notify: false) }),
+                   in: 0.5...3, step: 0.05).accessibilityLabel("Video zoom")
+            Divider()
+            LabeledContent("Speed") {
+                Picker("Speed", selection: Binding(get: { player.playbackSpeed }, set: setSpeed)) {
+                    ForEach([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2.0], id: \.self) { value in
+                        Text(String(format: "%g×", value)).tag(value)
+                    }
+                }.labelsHidden()
+            }
+            if player.usesMpvBackend {
+                Stepper("Audio delay  \(player.audioDelayMs) ms", value: Binding(
+                    get: { player.audioDelayMs }, set: { player.setAudioDelay(ms: $0); rememberTracks() }),
+                    in: -5000...5000, step: 50)
+                Stepper("Subtitle delay  \(player.subtitleDelayMs) ms", value: Binding(
+                    get: { player.subtitleDelayMs }, set: { player.setSubtitleDelay(ms: $0); rememberTracks() }),
+                    in: -10000...10000, step: 100)
+            }
+            LabeledContent("Sleep timer") {
+                Menu {
+                    Button("Off") { player.setSleepTimer(minutes: nil) }
+                    ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
+                        Button("\(minutes) minutes") { player.setSleepTimer(minutes: minutes) }
+                    }
+                    Button("End of video") { player.setSleepTimer(minutes: nil, endOfVideo: true) }
+                } label: {
+                    Text(player.sleepTimerMinutesRemaining.map { $0 == 0 ? "End of video" : "\($0) min" } ?? "Off")
+                }
+            }
+            #else
+            Text("Playback Controls").font(.headline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Speed: \(String(format: "%gx", player.playbackSpeed))").font(.caption)
+                HStack(spacing: 6) {
+                    ForEach([0.5, 1.0, 1.25, 1.5, 2.0], id: \.self) { spd in
+                        Button("\(String(format: "%g", spd))x") {
+                            player.setSpeed(spd)
+                            if let wt = appState.watchTogetherState, wt.isConnected, wt.canControl {
+                                appState.engine.wtSetRate(rate: spd)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Zoom: \(Int(player.videoZoom * 100))%").font(.caption)
+                CinlumSlider(value: Binding(get: { player.videoZoom }, set: { player.setZoom($0) }), range: 0.5...2.0)
+            }
+
+            #if os(macOS)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Audio Sync Offset: \(player.audioDelayMs) ms").font(.caption)
+                CinlumStepper(
+                    label: "",
+                    value: Binding(get: { player.audioDelayMs }, set: { player.setAudioDelay(ms: $0) }),
+                    range: -2000...2000,
+                    step: 50
+                )
+            }
+
+            #endif
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Sleep Timer").font(.caption)
+                HStack(spacing: 6) {
+                    Button("Off") { player.setSleepTimer(minutes: nil) }
+                    Button("15m") { player.setSleepTimer(minutes: 15) }
+                    Button("30m") { player.setSleepTimer(minutes: 30) }
+                    Button("60m") { player.setSleepTimer(minutes: 60) }
+                    Button("End") { player.setSleepTimer(minutes: nil, endOfVideo: true) }
+                }
+                .buttonStyle(.bordered)
+            }
+
+            #endif
+            #if os(macOS)
+            Divider()
+            Picker("Shader Preset", selection: $appState.settings.shaderPreset) {
+                Text("None").tag("none")
+                Text("Anime4K Fast").tag("anime4k_fast")
+                Text("Anime4K HQ").tag("anime4k_hq")
+                Text("ArtCNN").tag("artcnn")
+                Text("NVScaler").tag("nvscaler")
+            }
+            .onChange(of: appState.settings.shaderPreset) { _, _ in appState.saveSettings() }
+            #endif
+        }
+        .padding()
+        .cinlumSheetSize(width: CinlumLayout.tv(310, 820))
+    }
+
+    private var onlineSubtitleSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Online Subtitle Search").font(.title3.bold())
+            CinlumSearchBar(
+                placeholder: "Title or release name...",
+                text: $subtitleQuery,
+                onSubmit: {
+                    Task {
+                        subtitleResults = []
+                        subtitleMessage = "Searching…"
+                        do {
+                            subtitleResults = try await appState.engine.searchOnlineSubtitles(
+                                serverId: item.serverId, itemId: item.id, language: "eng",
+                                query: subtitleQuery.isEmpty ? nil : subtitleQuery
+                            )
+                            subtitleMessage = subtitleResults.isEmpty ? "No subtitles found." : nil
+                        } catch { subtitleMessage = "Subtitle search failed. Check your server’s subtitle providers." }
+                    }
+                },
+                onClear: { subtitleResults = []; subtitleMessage = nil }
+            )
+            if let subtitleMessage { Text(subtitleMessage).font(.subheadline) }
+            List(subtitleResults, id: \.id) { sub in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(sub.title).fontWeight(.medium)
+                        Text("\(sub.language) • \(sub.codec.uppercased()) • Score \(sub.score)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Download") {
+                        Task {
+                            do {
+                                try await appState.engine.downloadOnlineSubtitle(
+                                    serverId: item.serverId, itemId: item.id, downloadKey: sub.downloadKey
+                                )
+                                player.showToast("Subtitle downloaded to server")
+                                showSubtitleSearchSheet = false
+                            } catch { subtitleMessage = "The server could not download this subtitle." }
+                        }
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Close") { showSubtitleSearchSheet = false }
+            }
+        }
+        .padding()
+        .cinlumSheetSize(width: CinlumLayout.tv(480, 1100), height: CinlumLayout.tv(380, 740))
+    }
+
+    private func seekFromControls(to ms: Int64) {
+        player.seek(toMs: ms)
+        if let room = appState.watchTogetherState, room.isConnected, room.canControl {
+            appState.engine.wtSeek(positionMs: player.currentTimeMs)
+        }
+        scheduleControlsHide()
+    }
+
+    private func togglePlayback() {
+        player.togglePlayPause()
+        guard let room = appState.watchTogetherState, room.isConnected, room.canControl else { return }
+        if player.isPlaying {
+            appState.engine.wtPlay()
+        } else {
+            appState.engine.wtPause(positionMs: player.currentTimeMs)
+        }
+    }
+
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+        if showControls { scheduleControlsHide() }
+    }
+
+    private func scheduleControlsHide() {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !Task.isCancelled && player.isPlaying && !player.isBuffering && scrubbingMs == nil &&
+                !showTracksPopover && !showSettingsPopover && !showChaptersPopover && !showFileInfoSheet && !showSubtitleSearchSheet {
+                withAnimation(.easeOut(duration: 0.25)) { showControls = false }
+            }
+        }
+    }
+}
+
+struct FileInfoSheetView: View {
+    let item: MediaItem
+    let detail: MediaDetail?
+    let session: PlaybackSessionInfo
+    let backend: String
+    let usingHLS: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("File & Stream Information").font(.title3.bold())
+                Spacer()
+                Button("Done") { dismiss() }
+            }
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    LabeledContent("Title", value: item.title)
+                    LabeledContent("Server", value: "\(item.serverName) (\(String(describing: item.serverType)))")
+                    LabeledContent("Playback Mode", value: session.isOffline ? "Offline" : (usingHLS ? "HLS" : (session.isDirectPlay ? "Direct Play" : "Transcode")))
+                    LabeledContent("Player Backend", value: backend)
+
+                    if let versions = detail?.versions {
+                        ForEach(versions, id: \.id) { v in
+                            CinlumCardBox(title: "Version: \(v.title)") {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if let path = v.filePath { LabeledContent("File", value: path) }
+                                    if let c = v.container { LabeledContent("Container", value: c.uppercased()) }
+                                    if let sz = v.sizeBytes { LabeledContent("Size", value: formatBytes(sz)) }
+                                    if let br = v.bitrate {
+                                        let kbps = item.serverType == .plex ? br : br / 1_000
+                                        LabeledContent("Bitrate", value: "\(kbps) kbps")
+                                    }
+                                    Divider()
+                                    ForEach(v.streams, id: \.id) { s in
+                                        Text("• [\(String(describing: s.kind))] \(s.displayTitle) (\(s.codec))")
+                                            .font(.caption)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(6)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding()
+        .cinlumSheetSize(width: CinlumLayout.tv(560, 1200), height: CinlumLayout.tv(460, 780))
+    }
+}

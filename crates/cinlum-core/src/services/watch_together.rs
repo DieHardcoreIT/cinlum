@@ -1,0 +1,1294 @@
+use crate::error::{CinlumError, Result};
+use crate::models::{
+    ExternalIds, MediaItem, MediaType, WatchTogetherEvent, WatchTogetherParticipant,
+    WatchTogetherRoomState,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::{
+    connect_async, connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+
+const CODE_ALPHABET: &str = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const CLIENT_TAG: &str = concat!("Cinlum/", env!("CARGO_PKG_VERSION"));
+const PUBLIC_RELAYS_URL: &str = "https://openwatch.party/relays.json";
+const MAX_OUTBOUND_MESSAGES: usize = 64;
+const MAX_PENDING_EVENTS: usize = 128;
+const MAX_OUTSTANDING_PINGS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct RelayEntry {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub prefixes: String,
+}
+
+pub fn default_public_relays() -> Vec<RelayEntry> {
+    vec![
+        RelayEntry {
+            id: "na".into(),
+            name: "North America".into(),
+            url: "wss://na.relay.openwatch.party/v1/ws".into(),
+            prefixes: "2345678".into(),
+        },
+        RelayEntry {
+            id: "eu".into(),
+            name: "Europe".into(),
+            url: "wss://eu.relay.openwatch.party/v1/ws".into(),
+            prefixes: "9ABCDEF".into(),
+        },
+        RelayEntry {
+            id: "asia".into(),
+            name: "Asia".into(),
+            url: "wss://asia.relay.openwatch.party/v1/ws".into(),
+            prefixes: "GHJKMNP".into(),
+        },
+    ]
+}
+
+pub fn normalize_owp_code(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(6);
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '\u{00A0}'
+                | '\u{2007}'
+                | '\u{202F}'
+                | '-'
+                | '\u{2010}'
+                | '\u{2011}'
+                | '\u{2012}'
+                | '\u{2013}'
+                | '\u{2014}'
+                | '\u{2212}'
+        ) {
+            continue;
+        }
+        let up = ch.to_ascii_uppercase();
+        if !CODE_ALPHABET.contains(up) {
+            return None;
+        }
+        out.push(up);
+    }
+    if out.len() == 6 { Some(out) } else { None }
+}
+
+pub fn format_owp_code(code: &str) -> String {
+    if let Some(norm) = normalize_owp_code(code) {
+        format!("{}-{}", &norm[..3], &norm[3..])
+    } else {
+        code.to_uppercase()
+    }
+}
+
+pub fn resolve_custom_relay_ws_url(custom_base: &str) -> Option<RelayEntry> {
+    let trimmed = custom_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ws_url = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{}/v1/ws", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{}/v1/ws", rest)
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+        if trimmed.ends_with("/v1/ws") {
+            trimmed.to_string()
+        } else {
+            format!("{}/v1/ws", trimmed)
+        }
+    } else {
+        return None;
+    };
+    Some(RelayEntry {
+        id: "custom".into(),
+        name: trimmed.to_string(),
+        url: ws_url,
+        prefixes: CODE_ALPHABET.into(),
+    })
+}
+
+#[derive(Default)]
+struct ClockTracker {
+    origin: Option<Instant>,
+    sent: HashMap<u64, i64>,
+    best_rtt_ms: Option<i64>,
+    offset_ms: Option<i64>,
+}
+
+impl ClockTracker {
+    fn now_local_ms(&mut self) -> i64 {
+        let orig = *self.origin.get_or_insert_with(Instant::now);
+        orig.elapsed().as_millis() as i64
+    }
+
+    fn record_ping(&mut self, id: u64) {
+        let now = self.now_local_ms();
+        if self.sent.len() == MAX_OUTSTANDING_PINGS
+            && let Some(oldest) = self.sent.keys().min().copied()
+        {
+            self.sent.remove(&oldest);
+        }
+        self.sent.insert(id, now);
+    }
+
+    fn record_pong(&mut self, id: u64, server_time_ms: i64) {
+        let now = self.now_local_ms();
+        if let Some(t0) = self.sent.remove(&id) {
+            let rtt = (now - t0).max(0);
+            let est_offset = server_time_ms - (t0 + rtt / 2);
+            if self.best_rtt_ms.map(|b| rtt <= b + 20).unwrap_or(true) {
+                self.best_rtt_ms = Some(rtt);
+                self.offset_ms = Some(est_offset);
+            }
+        }
+    }
+
+    fn relay_now_ms(&mut self) -> Option<i64> {
+        let local = self.now_local_ms();
+        self.offset_ms.map(|off| local + off)
+    }
+}
+
+struct SessionInternals {
+    generation: u64,
+    state: Option<WatchTogetherRoomState>,
+    epoch: i64,
+    rev: i64,
+    at_ms: i64,
+    base_position_ms: i64,
+    clock: ClockTracker,
+    player_state: String,
+    match_state: Option<String>,
+    local_offset_ms: i64,
+}
+
+impl Default for SessionInternals {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            state: None,
+            epoch: 0,
+            rev: 0,
+            at_ms: 0,
+            base_position_ms: 0,
+            clock: ClockTracker::default(),
+            player_state: "idle".into(),
+            match_state: None,
+            local_offset_ms: 0,
+        }
+    }
+}
+
+pub struct WatchTogetherService {
+    internals: Arc<Mutex<SessionInternals>>,
+    events: Arc<Mutex<VecDeque<WatchTogetherEvent>>>,
+    session: Mutex<Option<RoomSession>>,
+    relays_cache: Arc<Mutex<Vec<RelayEntry>>>,
+}
+
+struct RoomSession {
+    outbound: mpsc::Sender<String>,
+    shutdown: Option<oneshot::Sender<String>>,
+    task: Option<JoinHandle<()>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl RoomSession {
+    fn close(mut self, action: &str) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(action.to_owned());
+        }
+        // Give the final protocol message a short chance to reach the relay.
+        // Dropping the service itself aborts immediately through Drop instead.
+        let mut task = self.task.take().unwrap();
+        self.runtime.spawn(async move {
+            if tokio::time::timeout(Duration::from_secs(1), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        });
+    }
+}
+
+impl Drop for RoomSession {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+impl Default for WatchTogetherService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WatchTogetherService {
+    pub fn new() -> Self {
+        Self {
+            internals: Arc::new(Mutex::new(SessionInternals::default())),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            session: Mutex::new(None),
+            relays_cache: Arc::new(Mutex::new(default_public_relays())),
+        }
+    }
+
+    async fn get_relays(&self, custom_relay_url: &str) -> Vec<RelayEntry> {
+        if let Some(custom) = resolve_custom_relay_ws_url(custom_relay_url) {
+            return vec![custom];
+        }
+        // Try refreshing public relays quickly (best-effort, 2s timeout)
+        if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), async {
+            reqwest::get(PUBLIC_RELAYS_URL)
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await
+        })
+        .await
+            && let Some(arr) = v["relays"].as_array()
+        {
+            let parsed: Vec<RelayEntry> = arr
+                .iter()
+                .filter_map(|item| {
+                    Some(RelayEntry {
+                        id: item["id"].as_str()?.to_string(),
+                        name: item["name"].as_str()?.to_string(),
+                        url: item["url"].as_str()?.to_string(),
+                        prefixes: item["prefixes"].as_str()?.to_string(),
+                    })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                *self.relays_cache.lock().unwrap() = parsed.clone();
+                return parsed;
+            }
+        }
+        self.relays_cache.lock().unwrap().clone()
+    }
+
+    pub async fn create_room(
+        &self,
+        custom_relay_url: String,
+        display_name: String,
+        shared_control: bool,
+    ) -> Result<WatchTogetherRoomState> {
+        let generation = self.close_room("leave");
+        let relays = self.get_relays(&custom_relay_url).await;
+        if relays.is_empty() {
+            return Err(CinlumError::Network {
+                message: "No Open Watch Party relays available".into(),
+            });
+        }
+
+        // Race all relays by WebSocket connect speed (OWP SDK §6)
+        let winner = race_fastest_relay(&relays).await?;
+        let name = sanitize_display_name(&display_name);
+
+        let handshake = json!({
+            "type": "create",
+            "name": name,
+            "client": CLIENT_TAG,
+        });
+
+        let state = self
+            .connect_and_handshake(winner, handshake, generation)
+            .await?;
+        if shared_control {
+            self.set_shared_control(true);
+        }
+        Ok(self.current_state().unwrap_or(state))
+    }
+
+    pub async fn join_room(
+        &self,
+        custom_relay_url: String,
+        room_code: String,
+        display_name: String,
+        create_if_missing: bool,
+    ) -> Result<WatchTogetherRoomState> {
+        let generation = self.close_room("leave");
+        let normalized = normalize_owp_code(&room_code).ok_or_else(|| CinlumError::InvalidInput {
+            message: "Room code must be 6 characters from the Open Watch Party alphabet (e.g. K7M-Q2X)".into(),
+        })?;
+
+        let relays = self.get_relays(&custom_relay_url).await;
+        let first_char = normalized.chars().next().unwrap();
+        let relay = relays
+            .into_iter()
+            .find(|r| r.prefixes.contains(first_char))
+            .ok_or_else(|| CinlumError::NotFound {
+                message: format!("No relay owns room code {}", format_owp_code(&normalized)),
+            })?;
+
+        let name = sanitize_display_name(&display_name);
+        let mut handshake = json!({
+            "type": "join",
+            "code": normalized,
+            "name": name,
+            "client": CLIENT_TAG,
+        });
+        if create_if_missing {
+            handshake["create"] = json!(true);
+        }
+
+        self.connect_and_handshake(relay, handshake, generation)
+            .await
+    }
+
+    async fn connect_and_handshake(
+        &self,
+        relay: RelayEntry,
+        handshake_msg: Value,
+        generation: u64,
+    ) -> Result<WatchTogetherRoomState> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(256 * 1024))
+            .max_frame_size(Some(256 * 1024));
+        let (ws_stream, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(&relay.url, Some(config), false),
+        )
+        .await
+        .map_err(|_| CinlumError::Network {
+            message: format!("Timed out connecting to relay {}", relay.name),
+        })?
+        .map_err(|e| CinlumError::Network {
+            message: format!("Relay {} unreachable: {}", relay.name, e),
+        })?;
+
+        let (mut write, mut read) = ws_stream.split();
+        let (tx, mut rx) = mpsc::channel::<String>(MAX_OUTBOUND_MESSAGES);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<String>();
+        let (joined_tx, joined_rx) = oneshot::channel::<Result<WatchTogetherRoomState>>();
+
+        // Initial clock sync ping + handshake (OWP SDK §5, §7)
+        {
+            let mut session = self.session.lock().unwrap();
+            {
+                let mut lock = self.internals.lock().unwrap();
+                if lock.generation != generation {
+                    return Err(CinlumError::Network {
+                        message: "Room connection cancelled".into(),
+                    });
+                }
+                *lock = SessionInternals::default();
+                lock.generation = generation;
+                lock.clock.record_ping(1);
+            }
+            let _ = tx.try_send(json!({"type": "ping", "id": 1}).to_string());
+            let _ = tx.try_send(handshake_msg.to_string());
+
+            let mut joined_tx_opt = Some(joined_tx);
+
+            let internals_ref = self.internals.clone();
+            let events_ref = self.events.clone();
+            let relay_clone = relay.clone();
+
+            // One owner for reads, writes and pings: dropping the sender closes the
+            // socket task instead of a separate ping sender keeping it alive forever.
+            let task = tokio::spawn(async move {
+                let mut ping_id: u64 = 2;
+                let mut next_ping = tokio::time::Instant::now() + Duration::from_millis(500);
+                let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    if joined_tx_opt.as_ref().is_some_and(|done| done.is_closed()) {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        shutdown = &mut shutdown_rx => {
+                            if let Ok(action) = shutdown {
+                                let message = json!({"type": action}).to_string();
+                                let _ = tokio::time::timeout(Duration::from_secs(1), write.send(Message::Text(message.into()))).await;
+                            }
+                            break;
+                        }
+                        msg = rx.recv() => {
+                            let Some(msg) = msg else { break };
+                            if !matches!(tokio::time::timeout(Duration::from_secs(1), write.send(Message::Text(msg.into()))).await, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(next_ping) => {
+                            {
+                                let mut lock = internals_ref.lock().unwrap();
+                                if lock.generation != generation { continue; }
+                                lock.clock.record_ping(ping_id);
+                            }
+                            let ping = json!({"type": "ping", "id": ping_id}).to_string();
+                            if !matches!(tokio::time::timeout(Duration::from_secs(1), write.send(Message::Text(ping.into()))).await, Ok(Ok(()))) {
+                                break;
+                            }
+                            ping_id += 1;
+                            next_ping = tokio::time::Instant::now() + if ping_id == 3 {
+                                Duration::from_millis(500)
+                            } else {
+                                Duration::from_secs(5)
+                            };
+                        }
+                        _ = tokio::time::sleep_until(handshake_deadline), if joined_tx_opt.is_some() => {
+                            break;
+                        }
+                        frame = read.next() => {
+                            let Some(frame) = frame else { break };
+                            match frame {
+                                Ok(Message::Text(text)) => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                        let msg_type = v["type"].as_str().unwrap_or("");
+                                        match msg_type {
+                                            "pong" => {
+                                                if let (Some(id), Some(st)) = (v["id"].as_u64(), v["serverTime"].as_i64()) {
+                                                    let mut lock = internals_ref.lock().unwrap();
+                                                    if lock.generation != generation { continue; }
+                                                    lock.clock.record_pong(id, st);
+                                                    let rtt = lock.clock.best_rtt_ms;
+                                                    if let Some(s) = lock.state.as_mut() {
+                                                        s.rtt_ms = rtt;
+                                                    }
+                                                }
+                                            }
+                                            "joined" => {
+                                                let Some(st) = apply_joined_snapshot(&internals_ref, &relay_clone, &v, generation) else { continue };
+                                                if let Some(done) = joined_tx_opt.take() {
+                                                    let _ = done.send(Ok(st));
+                                                }
+                                            }
+                                            "room" => {
+                                                apply_room_snapshot(&internals_ref, &events_ref, &v, generation);
+                                            }
+                                            "error" => {
+                                                let code = v["code"].as_str().unwrap_or("error");
+                                                let msg = v["message"].as_str().unwrap_or(code).to_string();
+                                                if let Some(done) = joined_tx_opt.take() {
+                                                    let _ = done.send(Err(CinlumError::Protocol {
+                                                        message: format!("{}: {}", code, msg),
+                                                    }));
+                                                    break;
+                                                } else {
+                                                    let lock = internals_ref.lock().unwrap();
+                                                    if lock.generation != generation { continue; }
+                                                    push_event(&mut events_ref.lock().unwrap(), WatchTogetherEvent {
+                                                        kind: "error".into(),
+                                                        peer_name: None,
+                                                        position_ms: None,
+                                                        is_playing: None,
+                                                        rate: None,
+                                                        title: None,
+                                                        message: Some(format!("{}: {}", code, msg)),
+                                                    });
+                                                }
+                                            }
+                                            "closed" => {
+                                                let reason = v["reason"].as_str().unwrap_or("ended");
+                                                let lock = internals_ref.lock().unwrap();
+                                                if lock.generation != generation { continue; }
+                                                push_event(&mut events_ref.lock().unwrap(), WatchTogetherEvent {
+                                                    kind: "closed".into(),
+                                                    peer_name: None,
+                                                    position_ms: None,
+                                                    is_playing: Some(false),
+                                                    rate: None,
+                                                    title: None,
+                                                    message: Some(format!("Room closed ({})", reason)),
+                                                });
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Ok(Message::Close(_)) | Err(_) => break,
+                                _ => {}
+                            }
+                        }
+                        else => break,
+                    }
+                }
+                if let Some(done) = joined_tx_opt.take() {
+                    let _ = done.send(Err(CinlumError::Network {
+                        message: "Connection closed before joining room".into(),
+                    }));
+                }
+                let mut lock = internals_ref.lock().unwrap();
+                if lock.generation == generation {
+                    lock.clock.sent.clear();
+                    if let Some(s) = lock.state.as_mut() {
+                        s.is_connected = false;
+                    }
+                }
+            });
+            *session = Some(RoomSession {
+                outbound: tx,
+                shutdown: Some(shutdown_tx),
+                task: Some(task),
+                runtime: tokio::runtime::Handle::current(),
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), joined_rx)
+            .await
+            .map_err(|_| CinlumError::Network {
+                message: "Relay did not answer handshake in time".into(),
+            })?
+            .map_err(|_| CinlumError::Network {
+                message: "Handshake cancelled".into(),
+            })?
+    }
+
+    fn send_json(&self, val: Value) {
+        if let Some(session) = self.session.lock().unwrap().as_ref() {
+            let _ = session.outbound.try_send(val.to_string());
+        }
+    }
+
+    pub fn set_media(&self, item: &MediaItem, version_id: Option<&str>, position_ms: i64) {
+        let kind = match item.media_type {
+            MediaType::Movie => "movie",
+            MediaType::Episode => "episode",
+            _ => "video",
+        };
+        let mut ids = serde_json::Map::new();
+        if kind != "video" {
+            if let Some(tmdb) = &item.external_ids.tmdb {
+                ids.insert("tmdb".into(), json!(tmdb));
+            }
+            if let Some(imdb) = &item.external_ids.imdb {
+                ids.insert("imdb".into(), json!(imdb));
+            }
+            if let Some(tvdb) = &item.external_ids.tvdb {
+                ids.insert("tvdb".into(), json!(tvdb));
+            }
+        }
+        let mut cinlum_ext = serde_json::Map::new();
+        cinlum_ext.insert("server".into(), json!(item.server_id));
+        cinlum_ext.insert("item".into(), json!(item.id));
+        if let Some(vid) = version_id
+            && !vid.is_empty()
+        {
+            cinlum_ext.insert("version".into(), json!(vid));
+        }
+
+        let mut media = json!({
+            "kind": kind,
+            "title": item.title,
+            "ids": ids,
+            "durationMs": item.duration_ms.max(1000),
+            "ext": {
+                "com.cinlum": cinlum_ext
+            }
+        });
+        if kind != "episode" {
+            if let Some(y) = item.year {
+                media["year"] = json!(y);
+            }
+        } else {
+            if let Some(gp) = &item.grandparent_title {
+                media["series"] = json!({ "title": gp, "ids": {} });
+            }
+            if let Some(s) = item.parent_index_number {
+                media["season"] = json!(s);
+            }
+            if let Some(e) = item.index_number {
+                media["episode"] = json!(e);
+            }
+        }
+
+        self.send_json(json!({
+            "type": "setMedia",
+            "media": media,
+            "positionMs": position_ms.max(0),
+        }));
+        self.report_player_status("ready", Some("matched"));
+    }
+
+    pub fn clear_media(&self) {
+        self.send_json(json!({ "type": "clearMedia" }));
+    }
+
+    pub fn report_player_status(&self, player_state: &str, match_state: Option<&str>) {
+        let (epoch, offset_ms, rtt_ms) = {
+            let mut lock = self.internals.lock().unwrap();
+            lock.player_state = player_state.to_string();
+            lock.match_state = match_state.map(|s| s.to_string());
+            (lock.epoch, lock.local_offset_ms, lock.clock.best_rtt_ms)
+        };
+        let mut msg = json!({
+            "type": "status",
+            "epoch": epoch,
+            "player": player_state,
+            "offsetMs": offset_ms,
+        });
+        if let Some(ms) = match_state {
+            msg["match"] = json!({ "state": ms });
+        }
+        if let Some(rtt) = rtt_ms {
+            msg["rttMs"] = json!(rtt);
+        }
+        self.send_json(msg);
+    }
+
+    pub fn send_play(&self) {
+        self.send_json(json!({ "type": "play" }));
+    }
+
+    pub fn send_pause(&self, position_ms: i64) {
+        let room_ms = self.local_to_room_ms(position_ms);
+        self.send_json(json!({ "type": "pause", "positionMs": room_ms }));
+    }
+
+    pub fn send_seek(&self, position_ms: i64) {
+        let room_ms = self.local_to_room_ms(position_ms);
+        self.send_json(json!({ "type": "seek", "positionMs": room_ms }));
+    }
+
+    pub fn send_rate(&self, rate: f64) {
+        let clamped = rate.clamp(0.5, 2.0);
+        self.send_json(json!({ "type": "rate", "rate": clamped }));
+    }
+
+    pub fn set_offset(&self, offset_ms: i64) {
+        let clamped = offset_ms.clamp(-604_800_000, 604_800_000);
+        let (ps, ms) = {
+            let mut lock = self.internals.lock().unwrap();
+            lock.local_offset_ms = clamped;
+            if let Some(s) = lock.state.as_mut() {
+                s.local_offset_ms = clamped;
+            }
+            (lock.player_state.clone(), lock.match_state.clone())
+        };
+        self.report_player_status(&ps, ms.as_deref());
+    }
+
+    pub fn set_shared_control(&self, everyone: bool) {
+        self.send_json(json!({
+            "type": "setControl",
+            "mode": if everyone { "everyone" } else { "host" }
+        }));
+    }
+
+    pub fn toggle_room_lock(&self, locked: bool) {
+        self.send_json(json!({ "type": "lock", "locked": locked }));
+    }
+
+    pub fn transfer_host(&self, target_peer_id: &str) {
+        self.send_json(json!({ "type": "transferHost", "peerId": target_peer_id }));
+    }
+
+    pub fn kick_participant(&self, target_peer_id: &str) {
+        self.send_json(json!({ "type": "kick", "peerId": target_peer_id }));
+    }
+
+    pub fn end_room(&self) {
+        self.close_room("end");
+    }
+
+    pub fn leave_room(&self) {
+        self.close_room("leave");
+    }
+
+    fn close_room(&self, action: &str) -> u64 {
+        let mut session = self.session.lock().unwrap();
+        let mut lock = self.internals.lock().unwrap();
+        let generation = lock.generation.wrapping_add(1);
+        *lock = SessionInternals::default();
+        lock.generation = generation;
+        self.events.lock().unwrap().clear();
+        if let Some(session) = session.take() {
+            session.close(action);
+        }
+        generation
+    }
+
+    fn local_to_room_ms(&self, local_ms: i64) -> i64 {
+        let off = self.internals.lock().unwrap().local_offset_ms;
+        (local_ms - off).max(0)
+    }
+
+    pub fn current_state(&self) -> Option<WatchTogetherRoomState> {
+        let mut lock = self.internals.lock().unwrap();
+        let relay_now = lock.clock.relay_now_ms();
+        let at_ms = lock.at_ms;
+        let base_pos = lock.base_position_ms;
+        let state = lock.state.as_mut()?;
+        // A released barrier schedules playback in relay time; do not start
+        // during the countdown while the position is still anchored.
+        state.is_playing = state.phase == "playing" && relay_now.is_some_and(|now| now >= at_ms);
+        if state.phase == "playing"
+            && let Some(now) = relay_now
+        {
+            let elapsed = (now - at_ms).max(0) as f64;
+            let live_pos = base_pos + (elapsed * state.playback_rate) as i64;
+            state.position_ms = if state.current_duration_ms > 0 {
+                live_pos.min(state.current_duration_ms)
+            } else {
+                live_pos
+            };
+        }
+        Some(state.clone())
+    }
+
+    pub fn drain_events(&self) -> Vec<WatchTogetherEvent> {
+        self.events.lock().unwrap().drain(..).collect()
+    }
+}
+
+fn push_event(events: &mut VecDeque<WatchTogetherEvent>, event: WatchTogetherEvent) {
+    if events.len() == MAX_PENDING_EVENTS {
+        events.pop_front();
+    }
+    events.push_back(event);
+}
+
+async fn race_fastest_relay(relays: &[RelayEntry]) -> Result<RelayEntry> {
+    if relays.len() == 1 {
+        return Ok(relays[0].clone());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for relay in relays {
+        let r = relay.clone();
+        set.spawn(async move {
+            let ok = tokio::time::timeout(Duration::from_secs(4), connect_async(&r.url))
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .is_some();
+            (r, ok)
+        });
+    }
+    while let Some(Ok((relay, ok))) = set.join_next().await {
+        if ok {
+            set.abort_all();
+            return Ok(relay);
+        }
+    }
+    Err(CinlumError::Network {
+        message: "Could not reach any Open Watch Party relay".into(),
+    })
+}
+
+fn sanitize_display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        "Cinlum User".into()
+    } else {
+        cleaned.chars().take(32).collect()
+    }
+}
+
+fn apply_joined_snapshot(
+    internals_ref: &Arc<Mutex<SessionInternals>>,
+    relay: &RelayEntry,
+    v: &Value,
+    generation: u64,
+) -> Option<WatchTogetherRoomState> {
+    let mut lock = internals_ref.lock().unwrap();
+    if lock.generation != generation {
+        return None;
+    }
+    let code = v["code"].as_str().unwrap_or("").to_string();
+    let peer_id = v["you"]["peerId"].as_str().unwrap_or("").to_string();
+    let room = &v["room"];
+    let media = &v["media"];
+
+    let mut st = build_state_from_room(
+        room,
+        if media.is_object() { Some(media) } else { None },
+        &code,
+        &peer_id,
+        &relay.name,
+        &relay.url,
+        lock.local_offset_ms,
+        lock.clock.best_rtt_ms,
+        None,
+    );
+    st.is_connected = true;
+    lock.epoch = room["epoch"].as_i64().unwrap_or(0);
+    lock.rev = room["rev"].as_i64().unwrap_or(1);
+    lock.at_ms = room["atMs"].as_i64().unwrap_or(0);
+    lock.base_position_ms = room["positionMs"].as_i64().unwrap_or(0);
+    lock.state = Some(st.clone());
+    Some(st)
+}
+
+fn apply_room_snapshot(
+    internals_ref: &Arc<Mutex<SessionInternals>>,
+    events_ref: &Arc<Mutex<VecDeque<WatchTogetherEvent>>>,
+    v: &Value,
+    generation: u64,
+) {
+    let mut lock = internals_ref.lock().unwrap();
+    if lock.generation != generation {
+        return;
+    }
+    let rev = v["rev"].as_i64().unwrap_or(0);
+    if rev <= lock.rev {
+        return;
+    }
+    let epoch = v["epoch"].as_i64().unwrap_or(lock.epoch);
+    let new_epoch = epoch != lock.epoch;
+    lock.rev = rev;
+    lock.epoch = epoch;
+    lock.at_ms = v["atMs"].as_i64().unwrap_or(0);
+    lock.base_position_ms = v["positionMs"].as_i64().unwrap_or(0);
+
+    let prev = lock.state.clone();
+    let (code, self_peer_id, relay_name, relay_url) = match &prev {
+        Some(p) => (
+            p.room_code.clone(),
+            p.self_peer_id.clone(),
+            p.relay_name.clone(),
+            p.relay_url.clone(),
+        ),
+        None => return,
+    };
+
+    let media_opt = if new_epoch {
+        if v["media"].is_object() {
+            Some(&v["media"])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let next_state = build_state_from_room(
+        v,
+        media_opt,
+        &code,
+        &self_peer_id,
+        &relay_name,
+        &relay_url,
+        lock.local_offset_ms,
+        lock.clock.best_rtt_ms,
+        if new_epoch { None } else { prev.as_ref() },
+    );
+
+    let mut events = events_ref.lock().unwrap();
+    if new_epoch {
+        push_event(
+            &mut events,
+            WatchTogetherEvent {
+                kind: "media_changed".into(),
+                peer_name: None,
+                position_ms: Some(next_state.position_ms),
+                is_playing: Some(next_state.is_playing),
+                rate: Some(next_state.playback_rate),
+                title: next_state.current_title.clone(),
+                message: None,
+            },
+        );
+    } else if let Some(action) = v["action"].as_object() {
+        let kind = action
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or("sync");
+        let by = action.get("by").and_then(|b| b.as_str());
+        let by_me = by == Some(self_peer_id.as_str());
+        if !by_me {
+            let actor_name = by.and_then(|bid| {
+                next_state
+                    .participants
+                    .iter()
+                    .find(|p| p.peer_id == bid)
+                    .map(|p| p.display_name.clone())
+            });
+            push_event(
+                &mut events,
+                WatchTogetherEvent {
+                    kind: kind.to_string(),
+                    peer_name: actor_name,
+                    position_ms: Some(next_state.position_ms),
+                    is_playing: Some(next_state.is_playing),
+                    rate: Some(next_state.playback_rate),
+                    title: next_state.current_title.clone(),
+                    message: None,
+                },
+            );
+        }
+    }
+
+    lock.state = Some(next_state);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_state_from_room(
+    room: &Value,
+    media: Option<&Value>,
+    code: &str,
+    self_peer_id: &str,
+    relay_name: &str,
+    relay_url: &str,
+    local_offset_ms: i64,
+    rtt_ms: Option<i64>,
+    keep_media_from: Option<&WatchTogetherRoomState>,
+) -> WatchTogetherRoomState {
+    let participants: Vec<WatchTogetherParticipant> = room["participants"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|p| {
+                    let player_state = p["player"].as_str().unwrap_or("idle").to_string();
+                    let match_state = p["match"]["state"].as_str().map(|s| s.to_string());
+                    WatchTogetherParticipant {
+                        peer_id: p["peerId"].as_str().unwrap_or("").to_string(),
+                        display_name: p["name"].as_str().unwrap_or("Guest").to_string(),
+                        client: p["client"].as_str().unwrap_or("").to_string(),
+                        is_host: p["host"].as_bool().unwrap_or(false),
+                        is_connected: p["connected"].as_bool().unwrap_or(true),
+                        is_ready: player_state == "ready",
+                        player_state,
+                        match_state,
+                        offset_ms: p["offsetMs"].as_i64().unwrap_or(0),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_host = participants
+        .iter()
+        .find(|p| p.peer_id == self_peer_id)
+        .map(|p| p.is_host)
+        .unwrap_or(false);
+    let shared_control = room["control"].as_str() == Some("everyone");
+    let phase = room["phase"].as_str().unwrap_or("idle").to_string();
+
+    let (
+        current_title,
+        current_year,
+        current_duration_ms,
+        current_external_ids,
+        cinlum_server_id,
+        cinlum_item_id,
+    ) = if let Some(m) = media {
+        let ids = &m["ids"];
+        let ext_ids = ExternalIds {
+            tmdb: ids["tmdb"].as_str().map(|s| s.to_string()),
+            tvdb: ids["tvdb"].as_str().map(|s| s.to_string()),
+            imdb: ids["imdb"].as_str().map(|s| s.to_string()),
+            plex_guid: None,
+        };
+        // Read older peers' extension fields while advertising our own namespace.
+        let cinlum_ext = m["ext"].get("com.cinlum").unwrap_or(&m["ext"]["app.plezy"]);
+        (
+            m["title"].as_str().map(|s| s.to_string()),
+            m["year"].as_i64().map(|y| y as i32),
+            m["durationMs"].as_i64().unwrap_or(0),
+            Some(ext_ids),
+            cinlum_ext["server"].as_str().map(|s| s.to_string()),
+            cinlum_ext["item"].as_str().map(|s| s.to_string()),
+        )
+    } else if let Some(prev) = keep_media_from {
+        (
+            prev.current_title.clone(),
+            prev.current_year,
+            prev.current_duration_ms,
+            prev.current_external_ids.clone(),
+            prev.cinlum_server_id.clone(),
+            prev.cinlum_item_id.clone(),
+        )
+    } else {
+        (None, None, 0, None, None, None)
+    };
+
+    WatchTogetherRoomState {
+        room_code: code.to_string(),
+        formatted_code: format_owp_code(code),
+        relay_name: relay_name.to_string(),
+        relay_url: relay_url.to_string(),
+        self_peer_id: self_peer_id.to_string(),
+        is_connected: true,
+        is_host,
+        can_control: is_host || shared_control,
+        shared_control,
+        is_locked: room["locked"].as_bool().unwrap_or(false),
+        is_playing: phase == "playing",
+        phase,
+        playback_rate: room["rate"].as_f64().unwrap_or(1.0),
+        local_offset_ms,
+        rtt_ms,
+        participants,
+        current_title,
+        current_year,
+        current_duration_ms,
+        current_external_ids,
+        cinlum_server_id,
+        cinlum_item_id,
+        position_ms: room["positionMs"].as_i64().unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn both_cinlum_and_legacy_peer_extensions_resolve_media() {
+        for namespace in ["com.cinlum", "app.plezy"] {
+            let media = json!({"title": "Fixture", "ext": {
+                namespace: {"server": "saved-server", "item": "saved-item"}
+            }});
+            let state = build_state_from_room(
+                &json!({}),
+                Some(&media),
+                "ABCDEF",
+                "self",
+                "Fixture relay",
+                "ws://localhost",
+                0,
+                None,
+                None,
+            );
+            assert_eq!(state.cinlum_server_id.as_deref(), Some("saved-server"));
+            assert_eq!(state.cinlum_item_id.as_deref(), Some("saved-item"));
+        }
+        assert!(CLIENT_TAG.starts_with("Cinlum/"));
+    }
+    use tokio::net::TcpListener;
+
+    async fn connected_fixture() -> (WatchTogetherService, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay = RelayEntry {
+            id: "test".into(),
+            name: "test".into(),
+            url: format!("ws://{addr}"),
+            prefixes: CODE_ALPHABET.into(),
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut messages = Vec::new();
+            while let Some(Ok(frame)) = socket.next().await {
+                if let Ok(text) = frame.to_text() {
+                    let value: Value = serde_json::from_str(text).unwrap();
+                    let kind = value["type"].as_str().unwrap_or("").to_owned();
+                    if kind == "join" {
+                        socket.send(Message::Text(json!({
+                            "type": "joined", "code": "K7MQ2X", "you": {"peerId": "self"},
+                            "room": {"epoch": 1, "rev": 1, "phase": "paused", "participants": []}
+                        }).to_string().into())).await.unwrap();
+                    }
+                    messages.push(kind);
+                }
+            }
+            messages
+        });
+        let service = WatchTogetherService::new();
+        service
+            .connect_and_handshake(relay, json!({"type":"join"}), 0)
+            .await
+            .unwrap();
+        (service, server)
+    }
+
+    #[tokio::test]
+    async fn leave_sends_final_message_and_releases_idle_connection() {
+        let (service, server) = connected_fixture().await;
+        assert!(service.current_state().unwrap().is_connected);
+        service.leave_room();
+        let messages = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(messages.iter().any(|message| message == "leave"));
+        assert!(service.current_state().is_none());
+        assert!(service.internals.lock().unwrap().clock.sent.is_empty());
+    }
+
+    #[test]
+    fn joined_identity_controls_host_permissions_and_suppresses_own_actions() {
+        for (peer_id, is_host) in [("p1", true), ("p2", false)] {
+            let service = WatchTogetherService::new();
+            let relay = default_public_relays().remove(0);
+            let room = json!({
+                "epoch": 1, "rev": 1, "phase": "paused", "control": "host",
+                "participants": [
+                    {"peerId": "p1", "name": "Host", "host": true},
+                    {"peerId": "p2", "name": "Guest", "host": false}
+                ]
+            });
+            let state = apply_joined_snapshot(
+                &service.internals,
+                &relay,
+                &json!({
+                    "type": "joined", "code": "ABCDEF", "you": {"peerId": peer_id},
+                    "room": room
+                }),
+                0,
+            )
+            .unwrap();
+            assert_eq!(state.self_peer_id, peer_id);
+            assert_eq!(state.is_host, is_host);
+            assert_eq!(state.can_control, is_host);
+
+            let mut update = room;
+            update["rev"] = json!(2);
+            update["action"] = json!({"kind": "pause", "by": peer_id});
+            apply_room_snapshot(&service.internals, &service.events, &update, 0);
+            assert!(service.drain_events().is_empty());
+
+            update["rev"] = json!(3);
+            update["action"]["by"] = json!(if is_host { "p2" } else { "p1" });
+            apply_room_snapshot(&service.internals, &service.events, &update, 0);
+            assert_eq!(service.drain_events()[0].kind, "pause");
+        }
+    }
+
+    #[test]
+    fn timeline_waits_for_scheduled_release_then_advances_at_room_rate() {
+        let service = WatchTogetherService::new();
+        let relay = default_public_relays().remove(0);
+        apply_joined_snapshot(
+            &service.internals,
+            &relay,
+            &json!({
+                "code": "ABCDEF", "you": {"peerId": "p1"},
+                "room": {"epoch": 1, "rev": 1, "phase": "playing",
+                    "positionMs": 10000, "atMs": 100000, "rate": 1.5}
+            }),
+            0,
+        )
+        .unwrap();
+        {
+            let mut internals = service.internals.lock().unwrap();
+            internals.clock.origin = Some(Instant::now());
+            internals.clock.offset_ms = Some(10000);
+        }
+        let waiting = service.current_state().unwrap();
+        assert!(!waiting.is_playing);
+        assert_eq!(waiting.position_ms, 10000);
+        {
+            let mut internals = service.internals.lock().unwrap();
+            internals.at_ms = internals.clock.relay_now_ms().unwrap() - 2000;
+        }
+        let playing = service.current_state().unwrap();
+        assert!(playing.is_playing);
+        assert!((13000..13500).contains(&playing.position_ms));
+    }
+
+    #[tokio::test]
+    async fn drop_releases_socket_task_and_shared_state() {
+        let (service, server) = connected_fixture().await;
+        let internals = Arc::downgrade(&service.internals);
+        let events = Arc::downgrade(&service.events);
+        drop(service);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(internals.upgrade().is_none());
+        assert!(events.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn end_room_is_delivered_before_connection_closes() {
+        let (service, server) = connected_fixture().await;
+        service.end_room();
+        let messages = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(messages.iter().any(|message| message == "end"));
+    }
+
+    #[tokio::test]
+    async fn leaving_from_a_ui_thread_does_not_require_an_entered_runtime() {
+        let (service, server) = connected_fixture().await;
+        std::thread::spawn(move || service.leave_room())
+            .join()
+            .unwrap();
+        let messages = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(messages.iter().any(|message| message == "leave"));
+    }
+
+    #[tokio::test]
+    async fn ending_a_room_bypasses_a_full_outbound_queue() {
+        let (service, server) = connected_fixture().await;
+        {
+            let session = service.session.lock().unwrap();
+            let outbound = &session.as_ref().unwrap().outbound;
+            for _ in 0..MAX_OUTBOUND_MESSAGES {
+                outbound
+                    .try_send(json!({"type":"play"}).to_string())
+                    .unwrap();
+            }
+            assert!(outbound.try_send("overflow".into()).is_err());
+        }
+        service.end_room();
+        let messages = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(messages.iter().any(|message| message == "end"));
+        assert!(!messages.iter().any(|message| message == "play"));
+    }
+
+    #[test]
+    fn unanswered_pings_and_unpolled_events_stay_bounded() {
+        let mut clock = ClockTracker::default();
+        let mut events = VecDeque::new();
+        for id in 0..1000 {
+            clock.record_ping(id);
+            push_event(
+                &mut events,
+                WatchTogetherEvent {
+                    kind: "sync".into(),
+                    peer_name: None,
+                    position_ms: Some(id as i64),
+                    is_playing: None,
+                    rate: None,
+                    title: None,
+                    message: None,
+                },
+            );
+        }
+        assert_eq!(clock.sent.len(), MAX_OUTSTANDING_PINGS);
+        assert!(clock.sent.contains_key(&999));
+        assert_eq!(events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(events.back().unwrap().position_ms, Some(999));
+    }
+
+    #[test]
+    fn retired_connections_cannot_replace_the_new_room_state() {
+        let service = WatchTogetherService::new();
+        service.leave_room();
+        let relay = default_public_relays().remove(0);
+        assert!(
+            apply_joined_snapshot(&service.internals, &relay, &json!({"code":"OLD123"}), 0)
+                .is_none()
+        );
+        apply_room_snapshot(
+            &service.internals,
+            &service.events,
+            &json!({"rev": 100, "epoch": 3}),
+            0,
+        );
+        assert!(service.current_state().is_none());
+        assert!(service.drain_events().is_empty());
+    }
+}

@@ -1,0 +1,1115 @@
+use crate::error::{CinlumError, Result};
+use crate::models::{
+    AppSettings, DownloadItem, DownloadStatus, LinkedPlexAccount, RecentWatchRoom, ScopedTrackPref,
+    ServerConnection, ServerType, SyncRule, UserProfile,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+type StoredProfileRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+/// Queue ID, server ID, item ID, playback position and watched state.
+pub type OfflineWatchEntry = (i64, String, String, i64, bool);
+
+/// Existing installations keep their database in place, including SQLite's WAL.
+/// New installations use the Cinlum name; no user data is copied or overwritten.
+pub fn database_path(directory: &Path) -> PathBuf {
+    let current = directory.join("cinlum.sqlite3");
+    let legacy = directory.join("plezy.sqlite3");
+    if !current.is_file() && legacy.is_file() {
+        legacy
+    } else {
+        current
+    }
+}
+
+/// Prefer an initialized Cinlum directory, otherwise reuse accessible legacy data.
+pub fn compatible_data_directory(current: PathBuf, legacy: PathBuf) -> PathBuf {
+    if !database_path(&current).is_file() && database_path(&legacy).is_file() {
+        legacy
+    } else {
+        current
+    }
+}
+
+pub struct Storage {
+    conn: Mutex<Connection>,
+}
+
+impl Storage {
+    pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
+        if let Some(parent) = db_path.as_ref().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                avatar_url TEXT,
+                plex_home_uuid TEXT,
+                pin_hash TEXT,
+                is_active INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                server_type TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                alternate_urls_json TEXT NOT NULL DEFAULT '[]',
+                access_token TEXT NOT NULL,
+                user_id TEXT,
+                machine_id TEXT NOT NULL,
+                is_owned INTEGER NOT NULL DEFAULT 1,
+                profile_id TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                profile_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                server_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT,
+                media_type_json TEXT NOT NULL,
+                thumb_url TEXT,
+                status TEXT NOT NULL,
+                progress REAL NOT NULL DEFAULT 0.0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                local_path TEXT,
+                error_message TEXT,
+                profile_id TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_rules (
+                id TEXT PRIMARY KEY,
+                server_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                keep_unwatched_count INTEGER NOT NULL DEFAULT 3,
+                include_specials INTEGER NOT NULL DEFAULT 0,
+                profile_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS offline_watch_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id TEXT NOT NULL,
+                server_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                position_ms INTEGER NOT NULL,
+                is_watched INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scoped_track_prefs (
+                profile_id TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                audio_stream_id TEXT,
+                subtitle_stream_id TEXT,
+                audio_delay_ms INTEGER NOT NULL DEFAULT 0,
+                subtitle_delay_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (profile_id, item_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS recent_watch_rooms (
+                profile_id TEXT NOT NULL,
+                code TEXT NOT NULL,
+                last_title TEXT,
+                last_joined_epoch INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, code)
+            );
+            ",
+        )?;
+
+        // A server and its Home cache belong to an authenticated profile.
+        let server_pk_columns: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('servers') WHERE pk > 0",
+            [],
+            |r| r.get(0),
+        )?;
+        if server_pk_columns == 1 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                ALTER TABLE servers RENAME TO servers_legacy;
+                CREATE TABLE servers (id TEXT NOT NULL, name TEXT NOT NULL, server_type TEXT NOT NULL,
+                    base_url TEXT NOT NULL, alternate_urls_json TEXT NOT NULL DEFAULT '[]', access_token TEXT NOT NULL,
+                    user_id TEXT, machine_id TEXT NOT NULL, is_owned INTEGER NOT NULL DEFAULT 1,
+                    profile_id TEXT NOT NULL, PRIMARY KEY (id, profile_id));
+                INSERT INTO servers SELECT * FROM servers_legacy;
+                DROP TABLE servers_legacy;
+                DROP TABLE IF EXISTS home_cache;
+                COMMIT;")?;
+        }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS home_cache (
+            profile_id TEXT NOT NULL, server_id TEXT NOT NULL, json TEXT NOT NULL,
+            PRIMARY KEY(profile_id, server_id));
+            CREATE TABLE IF NOT EXISTS plex_account (id INTEGER PRIMARY KEY CHECK(id=1), auth_token TEXT NOT NULL, owner_uuid TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS profile_sessions (profile_id TEXT PRIMARY KEY, auth_token TEXT NOT NULL);")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS plex_links (
+            profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL, account_name TEXT NOT NULL, account_token TEXT NOT NULL,
+            member_id TEXT NOT NULL, member_name TEXT NOT NULL, member_token TEXT NOT NULL,
+            PRIMARY KEY(profile_id, owner_id));",
+        )?;
+        let linked: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('servers') WHERE name='linked_owner'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !linked {
+            conn.execute("ALTER TABLE servers ADD COLUMN linked_owner TEXT", [])?;
+        }
+        let has_protected: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('profiles') WHERE name='plex_protected'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_protected {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN plex_protected INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
+        let has_available: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('profiles') WHERE name='plex_available'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_available {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN plex_available INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS library_cache (
+            profile_id TEXT NOT NULL, server_id TEXT NOT NULL, cache_key TEXT NOT NULL,
+            json TEXT NOT NULL, bytes INTEGER NOT NULL, saved_at INTEGER NOT NULL, accessed_at INTEGER NOT NULL,
+            PRIMARY KEY(profile_id, server_id, cache_key));")?;
+        let storage = Self {
+            conn: Mutex::new(conn),
+        };
+        storage.ensure_default_profile()?;
+        Ok(storage)
+    }
+
+    fn ensure_default_profile(&self) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let migrated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('profiles') WHERE name='is_default')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !migrated {
+            // Keep the active profile's storage key so downloads, other accounts,
+            // library caches and settings remain scoped to the same person.
+            // Never promote a locked or previously used Plex Home member.
+            tx.execute_batch("
+                ALTER TABLE profiles ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
+                UPDATE profiles SET is_default=1 WHERE id='default' AND plex_home_uuid IS NULL;
+                INSERT OR IGNORE INTO plex_links
+                    (profile_id, owner_id, account_name, account_token, member_id, member_name, member_token)
+                SELECT p.id, a.owner_uuid, coalesce(owner.name, 'Plex'), a.auth_token,
+                       p.plex_home_uuid, p.name, session.auth_token
+                FROM profiles p JOIN profile_sessions session ON session.profile_id=p.id
+                JOIN plex_account a ON a.id=1
+                LEFT JOIN profiles owner ON owner.plex_home_uuid=a.owner_uuid
+                WHERE p.is_active=1 AND p.plex_home_uuid IS NOT NULL AND p.plex_available=1
+                  AND EXISTS (SELECT 1 FROM servers s WHERE s.profile_id=p.id
+                              AND s.server_type='plex' AND s.linked_owner IS NULL);
+                UPDATE servers SET linked_owner=(SELECT owner_uuid FROM plex_account WHERE id=1),
+                    is_owned=is_owned AND (SELECT plex_home_uuid FROM profiles WHERE id=servers.profile_id)
+                                          =(SELECT owner_uuid FROM plex_account WHERE id=1)
+                WHERE server_type='plex' AND linked_owner IS NULL AND EXISTS (
+                    SELECT 1 FROM plex_links l JOIN profiles p ON l.profile_id=p.id
+                    WHERE p.id=servers.profile_id AND p.is_active=1 AND p.plex_home_uuid=l.member_id
+                      AND l.owner_id=(SELECT owner_uuid FROM plex_account WHERE id=1));
+                UPDATE profiles SET name='Default', is_default=1, plex_home_uuid=NULL,
+                    avatar_url=NULL, plex_protected=0
+                WHERE is_active=1 AND plex_home_uuid IS NOT NULL AND plex_available=1
+                  AND NOT EXISTS (SELECT 1 FROM profiles WHERE is_default=1)
+                  AND EXISTS (SELECT 1 FROM profile_sessions WHERE profile_id=profiles.id)
+                  AND NOT EXISTS (SELECT 1 FROM servers WHERE profile_id=profiles.id
+                                  AND server_type='plex' AND linked_owner IS NULL);
+                UPDATE profiles SET is_active=0 WHERE plex_home_uuid IS NOT NULL;
+            ")?;
+        }
+        tx.execute_batch("
+            INSERT INTO profiles(id,name,is_default)
+                SELECT 'default','Default',1 WHERE NOT EXISTS (SELECT 1 FROM profiles WHERE is_default=1);
+            UPDATE profiles SET is_active=1 WHERE is_default=1
+                AND NOT EXISTS (SELECT 1 FROM profiles WHERE is_active=1 AND plex_home_uuid IS NULL);
+        ")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- Profiles ----
+
+    pub fn list_profiles(&self) -> Result<Vec<UserProfile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, avatar_url, plex_home_uuid, pin_hash, is_active, plex_protected FROM profiles WHERE plex_home_uuid IS NULL ORDER BY is_default DESC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let pin_hash: Option<String> = r.get(4)?;
+                Ok(UserProfile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    avatar_url: r.get(2)?,
+                    plex_home_uuid: r.get(3)?,
+                    is_pin_protected: pin_hash.is_some() || r.get::<_, bool>(6)?,
+                    is_active: r.get::<_, i64>(5)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn active_profile(&self) -> Result<UserProfile> {
+        let profiles = self.list_profiles()?;
+        profiles
+            .into_iter()
+            .find(|p| p.is_active)
+            .ok_or_else(|| CinlumError::NotFound {
+                message: "No active profile".into(),
+            })
+    }
+
+    pub fn create_profile(
+        &self,
+        name: String,
+        avatar_url: Option<String>,
+        plex_home_uuid: Option<String>,
+        pin: Option<String>,
+    ) -> Result<UserProfile> {
+        let name = name.trim().to_owned();
+        if name.is_empty() || plex_home_uuid.is_some() {
+            return Err(CinlumError::InvalidInput {
+                message: "Enter a local Cinlum profile name.".into(),
+            });
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let pin_hash = pin.map(|p| hash_pin(&p));
+        let conn = self.conn.lock().unwrap();
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM profiles WHERE plex_home_uuid IS NULL AND name=?1 COLLATE NOCASE)", [&name], |r| r.get::<_,bool>(0))? {
+            return Err(CinlumError::InvalidInput { message: "A Cinlum profile with that name already exists.".into() });
+        }
+        conn.execute(
+            "INSERT INTO profiles (id, name, avatar_url, plex_home_uuid, pin_hash, is_active) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            params![id, name, avatar_url, plex_home_uuid, pin_hash],
+        )?;
+        Ok(UserProfile {
+            id,
+            name,
+            avatar_url,
+            plex_home_uuid,
+            is_pin_protected: pin_hash.is_some(),
+            is_active: false,
+        })
+    }
+
+    pub fn switch_profile(&self, identifier: &str, pin: Option<&str>) -> Result<UserProfile> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<StoredProfileRow> = conn
+            .query_row(
+                "SELECT id, name, avatar_url, plex_home_uuid, pin_hash FROM profiles
+                 WHERE plex_home_uuid IS NULL AND (id = ?1 OR name = ?1 COLLATE NOCASE) ORDER BY id = ?1 DESC LIMIT 1",
+                params![identifier],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let (id, name, avatar_url, plex_home_uuid, pin_hash) =
+            row.ok_or_else(|| CinlumError::NotFound {
+                message: format!("Profile '{}' not found", identifier),
+            })?;
+
+        if let Some(expected_hash) = &pin_hash {
+            match pin {
+                Some(supplied) if &hash_pin(supplied) == expected_hash => {}
+                _ => {
+                    return Err(CinlumError::Auth {
+                        message: "Invalid or missing profile PIN".into(),
+                    });
+                }
+            }
+        }
+
+        conn.execute("UPDATE profiles SET is_active = (id = ?1)", params![id])?;
+
+        Ok(UserProfile {
+            id,
+            name,
+            avatar_url,
+            plex_home_uuid,
+            is_pin_protected: pin_hash.is_some(),
+            is_active: true,
+        })
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1 AND is_default=1)",
+            [profile_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(CinlumError::InvalidInput {
+                message: "Cannot delete default profile".into(),
+            });
+        }
+        conn.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])?;
+        conn.execute(
+            "DELETE FROM servers WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        conn.execute(
+            "DELETE FROM library_cache WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        conn.execute(
+            "DELETE FROM settings WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        let active_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM profiles WHERE is_active = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if active_count == 0 {
+            conn.execute("UPDATE profiles SET is_active = 1 WHERE is_default=1", [])?;
+        }
+        Ok(())
+    }
+
+    pub fn cached_home(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<crate::models::ServerHomeSnapshot>> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn.query_row("SELECT json FROM home_cache WHERE server_id = ?1 AND profile_id = (SELECT id FROM profiles WHERE is_active=1)", [server_id], |r| r.get(0)).optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    pub fn save_home(&self, home: &crate::models::ServerHomeSnapshot) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO home_cache (profile_id, server_id, json)
+            SELECT profile_id,id,?3 FROM servers WHERE profile_id=?1 AND id=?2 AND access_token=?4
+            ON CONFLICT(profile_id, server_id) DO UPDATE SET json = excluded.json",
+            params![
+                home.server.profile_id,
+                home.server.id,
+                serde_json::to_string(home)?,
+                home.server.access_token
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn cached_library(
+        &self,
+        scope: &crate::services::library_cache::LibraryCacheScope,
+    ) -> Result<Option<crate::services::library_cache::CachedLibraryPage>> {
+        let row: Option<(String, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            let row = conn
+                .query_row(
+                    "SELECT json, saved_at FROM library_cache
+                WHERE profile_id=?1 AND server_id=?2 AND cache_key=?3",
+                    params![scope.profile_id, scope.server_id, scope.key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            conn.execute("UPDATE library_cache SET accessed_at=?4 WHERE profile_id=?1 AND server_id=?2 AND cache_key=?3",
+                params![scope.profile_id, scope.server_id, scope.key, crate::services::library_cache::now_seconds()])?;
+            row
+        };
+        Ok(row.and_then(|(json, saved_at)| {
+            serde_json::from_str::<crate::LibraryPage>(&json)
+                .ok()
+                .filter(|page| page.total_count == Some(page.items.len() as i32))
+                .map(|page| crate::services::library_cache::CachedLibraryPage {
+                    page,
+                    saved_at,
+                    bytes: json.len(),
+                })
+        }))
+    }
+
+    pub fn save_library(
+        &self,
+        scope: &crate::services::library_cache::LibraryCacheScope,
+        page: &crate::LibraryPage,
+        saved_at: i64,
+    ) -> Result<usize> {
+        // Serialization and parsing run outside the DB lock, on the caller's worker.
+        if page.total_count != Some(page.items.len() as i32) {
+            return Err(CinlumError::InvalidInput {
+                message: "Only complete libraries can be cached.".into(),
+            });
+        }
+        let json = serde_json::to_string(page)?;
+        let bytes = json.len();
+        if bytes > crate::services::library_cache::MAX_DISK_BYTES {
+            return Ok(bytes);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO library_cache(profile_id,server_id,cache_key,json,bytes,saved_at,accessed_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(profile_id,server_id,cache_key)
+            DO UPDATE SET json=excluded.json,bytes=excluded.bytes,saved_at=excluded.saved_at,accessed_at=excluded.accessed_at",
+            params![scope.profile_id,scope.server_id,scope.key,json,bytes as i64,saved_at])?;
+        loop {
+            let (count, weight): (i64, i64) = tx.query_row(
+                "SELECT count(*),coalesce(sum(bytes),0) FROM library_cache",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if count <= 12 && weight <= crate::services::library_cache::MAX_DISK_BYTES as i64 {
+                break;
+            }
+            tx.execute("DELETE FROM library_cache WHERE rowid=(SELECT rowid FROM library_cache ORDER BY accessed_at,rowid LIMIT 1)", [])?;
+        }
+        tx.commit()?;
+        Ok(bytes)
+    }
+
+    pub fn expire_library_cache(&self, server_id: &str, profile_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE library_cache SET saved_at=0
+            WHERE server_id=?1 AND profile_id=?2",
+            params![server_id, profile_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn linked_plex_accounts(&self, local: &str) -> Result<Vec<LinkedPlexAccount>> {
+        let conn = self.conn.lock().unwrap();
+        let mut query = conn.prepare("SELECT owner_id,account_name,member_id,member_name FROM plex_links WHERE profile_id=?1 ORDER BY account_name,owner_id")?;
+        let mut servers = conn.prepare(
+            "SELECT id FROM servers WHERE profile_id=?1 AND linked_owner=?2 ORDER BY id",
+        )?;
+        let accounts = query
+            .query_map([local], |row| {
+                let id: String = row.get(0)?;
+                let server_ids = servers
+                    .query_map(params![local, id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(LinkedPlexAccount {
+                    id,
+                    account_name: row.get(1)?,
+                    member_id: row.get(2)?,
+                    member_name: row.get(3)?,
+                    server_ids,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(accounts)
+    }
+
+    pub fn link_account_token(&self, local: &str, owner: &str) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT account_token FROM plex_links WHERE profile_id=?1 AND owner_id=?2",
+            params![local, owner],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn server_link(
+        &self,
+        server: &ServerConnection,
+    ) -> Result<Option<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT l.account_token,l.owner_id,l.member_token FROM plex_links l JOIN servers s
+            ON s.linked_owner=l.owner_id AND s.profile_id=l.profile_id WHERE s.id=?1 AND s.profile_id=?2",
+            params![server.id,server.profile_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+    }
+
+    pub fn commit_plex_link(
+        &self,
+        local: &str,
+        owner: &UserProfile,
+        account_token: &str,
+        member: &UserProfile,
+        member_token: &str,
+        servers: &[ServerConnection],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1 AND is_active=1)",
+            [local],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Err(CinlumError::Auth {
+                message: "The active profile changed. Please reconnect.".into(),
+            });
+        }
+        for table in ["home_cache", "library_cache"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE profile_id=?1 AND server_id IN
+                (SELECT id FROM servers WHERE profile_id=?1 AND linked_owner=?2)"
+                ),
+                params![local, owner.id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM servers WHERE profile_id=?1 AND linked_owner=?2",
+            params![local, owner.id],
+        )?;
+        tx.execute("INSERT OR REPLACE INTO plex_links(profile_id,owner_id,account_name,account_token,member_id,member_name,member_token)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![local,owner.id,owner.name,account_token,member.id,member.name,member_token])?;
+        for server in servers {
+            tx.execute("INSERT INTO servers(id,name,server_type,base_url,alternate_urls_json,access_token,user_id,machine_id,is_owned,profile_id,linked_owner)
+                VALUES(?1,?2,'plex',?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![server.id,server.name,server.base_url,serde_json::to_string(&server.alternate_urls)?,server.access_token,server.user_id,server.machine_id,server.is_owned,local,owner.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // An in-flight connectivity probe must never reinsert a disconnected server.
+    pub fn update_server_route(&self, server: &ServerConnection) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE servers SET base_url=?1,alternate_urls_json=?2 WHERE profile_id=?3 AND id=?4 AND access_token=?5",
+            params![server.base_url,serde_json::to_string(&server.alternate_urls)?,server.profile_id,server.id,server.access_token])?;
+        Ok(())
+    }
+
+    // ---- Servers ----
+
+    pub fn upsert_server(&self, server: &ServerConnection) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let st = match server.server_type {
+            ServerType::Plex => "plex",
+            ServerType::Jellyfin => "jellyfin",
+            ServerType::Emby => "emby",
+        };
+        let alt_json = serde_json::to_string(&server.alternate_urls)?;
+        conn.execute(
+            "INSERT INTO servers (id, name, server_type, base_url, alternate_urls_json, access_token, user_id, machine_id, is_owned, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id, profile_id) DO UPDATE SET
+                name = excluded.name,
+                server_type = excluded.server_type,
+                base_url = excluded.base_url,
+                alternate_urls_json = excluded.alternate_urls_json,
+                access_token = excluded.access_token,
+                user_id = excluded.user_id,
+                machine_id = excluded.machine_id,
+                is_owned = excluded.is_owned,
+                profile_id = excluded.profile_id",
+            params![
+                server.id,
+                server.name,
+                st,
+                server.base_url,
+                alt_json,
+                server.access_token,
+                server.user_id,
+                server.machine_id,
+                if server.is_owned { 1 } else { 0 },
+                server.profile_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_servers(&self, profile_id: &str) -> Result<Vec<ServerConnection>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, server_type, base_url, alternate_urls_json, access_token, user_id, machine_id, is_owned, profile_id
+             FROM servers WHERE profile_id = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![profile_id], |r| {
+                let st_str: String = r.get(2)?;
+                let server_type = match st_str.as_str() {
+                    "jellyfin" => ServerType::Jellyfin,
+                    "emby" => ServerType::Emby,
+                    _ => ServerType::Plex,
+                };
+                let alt_json: String = r.get(4)?;
+                let alternate_urls: Vec<String> =
+                    serde_json::from_str(&alt_json).unwrap_or_default();
+                Ok(ServerConnection {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    server_type,
+                    base_url: r.get(3)?,
+                    alternate_urls,
+                    access_token: r.get(5)?,
+                    user_id: r.get(6)?,
+                    machine_id: r.get(7)?,
+                    is_owned: r.get::<_, i64>(8)? != 0,
+                    is_online: false,
+                    profile_id: r.get(9)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_server(&self, server_id: &str) -> Result<ServerConnection> {
+        let profile = self.active_profile()?;
+        self.get_server_for_profile(server_id, &profile.id)
+    }
+
+    pub fn get_server_for_profile(
+        &self,
+        server_id: &str,
+        profile_id: &str,
+    ) -> Result<ServerConnection> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, server_type, base_url, alternate_urls_json, access_token, user_id, machine_id, is_owned, profile_id
+             FROM servers WHERE id = ?1 AND profile_id = ?2",
+            params![server_id,profile_id],
+            |r| {
+                let st_str: String = r.get(2)?;
+                let server_type = match st_str.as_str() {
+                    "jellyfin" => ServerType::Jellyfin,
+                    "emby" => ServerType::Emby,
+                    _ => ServerType::Plex,
+                };
+                let alt_json: String = r.get(4)?;
+                let alternate_urls: Vec<String> =
+                    serde_json::from_str(&alt_json).unwrap_or_default();
+                Ok(ServerConnection {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    server_type,
+                    base_url: r.get(3)?,
+                    alternate_urls,
+                    access_token: r.get(5)?,
+                    user_id: r.get(6)?,
+                    machine_id: r.get(7)?,
+                    is_owned: r.get::<_, i64>(8)? != 0,
+                    is_online: false,
+                    profile_id: r.get(9)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CinlumError::NotFound {
+            message: format!("Server '{}' not found", server_id),
+        })
+    }
+
+    pub fn remove_server(&self, server_id: &str) -> Result<()> {
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction()?;
+        conn.execute("DELETE FROM library_cache WHERE server_id=?1 AND profile_id=(SELECT id FROM profiles WHERE is_active=1)", [server_id])?;
+        conn.execute("DELETE FROM home_cache WHERE server_id = ?1 AND profile_id = (SELECT id FROM profiles WHERE is_active=1)", params![server_id])?;
+        conn.execute("DELETE FROM servers WHERE id = ?1 AND profile_id = (SELECT id FROM profiles WHERE is_active=1)", params![server_id])?;
+        conn.execute("DELETE FROM plex_links WHERE profile_id=(SELECT id FROM profiles WHERE is_active=1)
+            AND NOT EXISTS (SELECT 1 FROM servers WHERE profile_id=plex_links.profile_id AND linked_owner=plex_links.owner_id)", [])?;
+        conn.commit()?;
+        Ok(())
+    }
+
+    // ---- Settings ----
+
+    pub fn get_settings(&self, profile_id: &str) -> Result<AppSettings> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT json FROM settings WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(j) => Ok(serde_json::from_str(&j).unwrap_or_default()),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, profile_id: &str, settings: &AppSettings) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string_pretty(settings)?;
+        conn.execute(
+            "INSERT INTO settings (profile_id, json) VALUES (?1, ?2)
+             ON CONFLICT(profile_id) DO UPDATE SET json = excluded.json",
+            params![profile_id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn export_settings_json(&self, profile_id: &str) -> Result<String> {
+        let settings = self.get_settings(profile_id)?;
+        Ok(serde_json::to_string_pretty(&settings)?)
+    }
+
+    pub fn import_settings_json(&self, profile_id: &str, json: &str) -> Result<AppSettings> {
+        let parsed: AppSettings = serde_json::from_str(json)?;
+        self.save_settings(profile_id, &parsed)?;
+        Ok(parsed)
+    }
+
+    // ---- Downloads ----
+
+    pub fn upsert_download(&self, item: &DownloadItem) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let media_type_json = serde_json::to_string(&item.media_type)?;
+        let status = match item.status {
+            DownloadStatus::Queued => "queued",
+            DownloadStatus::Downloading => "downloading",
+            DownloadStatus::Paused => "paused",
+            DownloadStatus::Completed => "completed",
+            DownloadStatus::Failed => "failed",
+        };
+        conn.execute(
+            "INSERT INTO downloads (id, server_id, item_id, title, subtitle, media_type_json, thumb_url, status, progress, downloaded_bytes, total_bytes, local_path, error_message, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                progress = excluded.progress,
+                downloaded_bytes = excluded.downloaded_bytes,
+                total_bytes = excluded.total_bytes,
+                local_path = excluded.local_path,
+                error_message = excluded.error_message",
+            params![
+                item.id,
+                item.server_id,
+                item.item_id,
+                item.title,
+                item.subtitle,
+                media_type_json,
+                item.thumb_url,
+                status,
+                item.progress,
+                item.downloaded_bytes,
+                item.total_bytes,
+                item.local_path,
+                item.error_message,
+                item.profile_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_downloads(&self, profile_id: &str) -> Result<Vec<DownloadItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, server_id, item_id, title, subtitle, media_type_json, thumb_url, status, progress, downloaded_bytes, total_bytes, local_path, error_message, profile_id
+             FROM downloads WHERE profile_id = ?1 ORDER BY rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![profile_id], |r| {
+                let mt_json: String = r.get(5)?;
+                let status_str: String = r.get(7)?;
+                let status = match status_str.as_str() {
+                    "downloading" => DownloadStatus::Downloading,
+                    "paused" => DownloadStatus::Paused,
+                    "completed" => DownloadStatus::Completed,
+                    "failed" => DownloadStatus::Failed,
+                    _ => DownloadStatus::Queued,
+                };
+                Ok(DownloadItem {
+                    id: r.get(0)?,
+                    server_id: r.get(1)?,
+                    item_id: r.get(2)?,
+                    title: r.get(3)?,
+                    subtitle: r.get(4)?,
+                    media_type: serde_json::from_str(&mt_json)
+                        .unwrap_or(crate::models::MediaType::Movie),
+                    thumb_url: r.get(6)?,
+                    status,
+                    progress: r.get(8)?,
+                    downloaded_bytes: r.get(9)?,
+                    total_bytes: r.get(10)?,
+                    local_path: r.get(11)?,
+                    error_message: r.get(12)?,
+                    profile_id: r.get(13)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_completed_download(
+        &self,
+        profile_id: &str,
+        server_id: &str,
+        item_id: &str,
+    ) -> Result<Option<DownloadItem>> {
+        Ok(self.list_downloads(profile_id)?.into_iter().find(|d| {
+            d.server_id == server_id
+                && d.item_id == item_id
+                && d.status == DownloadStatus::Completed
+                && d.local_path
+                    .as_ref()
+                    .map(|p| Path::new(p).exists())
+                    .unwrap_or(false)
+        }))
+    }
+
+    pub fn remove_download(&self, download_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let local_path: Option<String> = conn
+            .query_row(
+                "SELECT local_path FROM downloads WHERE id = ?1",
+                params![download_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(p) = local_path {
+            let _ = std::fs::remove_file(p);
+        }
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
+        Ok(())
+    }
+
+    // ---- Sync Rules ----
+
+    pub fn upsert_sync_rule(&self, rule: &SyncRule) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_rules (id, server_id, item_id, title, keep_unwatched_count, include_specials, profile_id, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                keep_unwatched_count = excluded.keep_unwatched_count,
+                include_specials = excluded.include_specials,
+                enabled = excluded.enabled",
+            params![
+                rule.id,
+                rule.server_id,
+                rule.item_id,
+                rule.title,
+                rule.keep_unwatched_count,
+                if rule.include_specials { 1 } else { 0 },
+                rule.profile_id,
+                if rule.enabled { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sync_rules(&self, profile_id: &str) -> Result<Vec<SyncRule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, server_id, item_id, title, keep_unwatched_count, include_specials, profile_id, enabled
+             FROM sync_rules WHERE profile_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![profile_id], |r| {
+                Ok(SyncRule {
+                    id: r.get(0)?,
+                    server_id: r.get(1)?,
+                    item_id: r.get(2)?,
+                    title: r.get(3)?,
+                    keep_unwatched_count: r.get(4)?,
+                    include_specials: r.get::<_, i64>(5)? != 0,
+                    profile_id: r.get(6)?,
+                    enabled: r.get::<_, i64>(7)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_sync_rule(&self, rule_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sync_rules WHERE id = ?1", params![rule_id])?;
+        Ok(())
+    }
+
+    // ---- Offline Watch State Sync Queue ----
+
+    pub fn enqueue_offline_watch_state(
+        &self,
+        profile_id: &str,
+        server_id: &str,
+        item_id: &str,
+        position_ms: i64,
+        is_watched: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = crate::services::library_cache::now_seconds();
+        conn.execute(
+            "INSERT INTO offline_watch_queue (profile_id, server_id, item_id, position_ms, is_watched, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                profile_id,
+                server_id,
+                item_id,
+                position_ms,
+                if is_watched { 1 } else { 0 },
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_offline_watch_queue(&self, profile_id: &str) -> Result<Vec<OfflineWatchEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, server_id, item_id, position_ms, is_watched FROM offline_watch_queue WHERE profile_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![profile_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_offline_watch_entry(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM offline_watch_queue WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- Scoped Track Preferences ----
+
+    pub fn save_scoped_track_pref(&self, profile_id: &str, pref: &ScopedTrackPref) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO scoped_track_prefs (profile_id, item_key, audio_stream_id, subtitle_stream_id, audio_delay_ms, subtitle_delay_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(profile_id, item_key) DO UPDATE SET
+                audio_stream_id = excluded.audio_stream_id,
+                subtitle_stream_id = excluded.subtitle_stream_id,
+                audio_delay_ms = excluded.audio_delay_ms,
+                subtitle_delay_ms = excluded.subtitle_delay_ms",
+            params![
+                profile_id,
+                pref.item_key,
+                pref.audio_stream_id,
+                pref.subtitle_stream_id,
+                pref.audio_delay_ms,
+                pref.subtitle_delay_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_scoped_track_pref(
+        &self,
+        profile_id: &str,
+        item_key: &str,
+    ) -> Result<Option<ScopedTrackPref>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT item_key, audio_stream_id, subtitle_stream_id, audio_delay_ms, subtitle_delay_ms
+                 FROM scoped_track_prefs WHERE profile_id = ?1 AND item_key = ?2",
+                params![profile_id, item_key],
+                |r| {
+                    Ok(ScopedTrackPref {
+                        item_key: r.get(0)?,
+                        audio_stream_id: r.get(1)?,
+                        subtitle_stream_id: r.get(2)?,
+                        audio_delay_ms: r.get(3)?,
+                        subtitle_delay_ms: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    // ---- Recent Watch Together Rooms ----
+
+    pub fn upsert_recent_watch_room(
+        &self,
+        profile_id: &str,
+        code: &str,
+        last_title: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = crate::services::library_cache::now_seconds();
+        conn.execute(
+            "INSERT INTO recent_watch_rooms (profile_id, code, last_title, last_joined_epoch)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id, code) DO UPDATE SET
+                last_title = COALESCE(excluded.last_title, recent_watch_rooms.last_title),
+                last_joined_epoch = excluded.last_joined_epoch",
+            params![profile_id, code, last_title, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_watch_rooms(&self, profile_id: &str) -> Result<Vec<RecentWatchRoom>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT code, last_title, last_joined_epoch
+             FROM recent_watch_rooms WHERE profile_id = ?1
+             ORDER BY last_joined_epoch DESC LIMIT 12",
+        )?;
+        let rows = stmt
+            .query_map(params![profile_id], |r| {
+                let code: String = r.get(0)?;
+                Ok(RecentWatchRoom {
+                    formatted_code: crate::services::watch_together::format_owp_code(&code),
+                    code,
+                    last_title: r.get(1)?,
+                    last_joined_epoch: r.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_recent_watch_room(&self, profile_id: &str, code: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM recent_watch_rooms WHERE profile_id = ?1 AND code = ?2",
+            params![profile_id, code],
+        )?;
+        Ok(())
+    }
+}
+
+fn hash_pin(pin: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    // This is a persisted hash domain, not product branding. Changing it would
+    // prevent existing profile PINs from unlocking after the Cinlum rename.
+    hasher.update(b"plezy-pin-v3:");
+    hasher.update(pin.as_bytes());
+    crate::encoding::hex_lower(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod hash_tests {
+    #[test]
+    fn existing_pin_hashes_remain_valid_after_sha2_upgrade() {
+        assert_eq!(
+            super::hash_pin("1234"),
+            "332cb3d4b9a4de33202e4c551ff4c13a9b806f6446156c1ba24dd55895f467e9"
+        );
+    }
+}

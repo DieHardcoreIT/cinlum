@@ -1,0 +1,831 @@
+import AVFoundation
+import AVKit
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+import Combine
+import Foundation
+import SwiftUI
+
+/// Unified native Apple video player engine:
+/// - On macOS with `libmpv` available: plays ALL containers & codecs natively (MKV, HEVC, AV1,
+///   VP9, DTS, TrueHD, AC3/EAC3, ASS/SSA/PGS subtitles, shaders) via `MpvBackend` OpenGL renderer.
+/// - On iOS, direct playback uses libmpv with Metal, including software decoding.
+/// - On tvOS, iOS compatibility streams, or macOS without `libmpv`: uses `AVPlayer` with automatic HLS Direct Stream
+///   selection when the container or codec requires server conversion.
+@MainActor
+final class VideoPlayerEngine: ObservableObject {
+    @Published var isPlaying = false
+    @Published var isBuffering = true
+    @Published var currentTimeMs: Int64 = 0
+    @Published var durationMs: Int64 = 0
+    @Published var volume: Double = 1.0
+    @Published var isMuted = false
+    @Published var playbackSpeed: Double = 1.0
+    @Published var videoZoom: Double = 1.0
+    @Published var videoFit: VideoFit = .fit {
+        didSet {
+            #if os(iOS)
+            if usesMpvBackend { mpvBackend.fit(videoFit) }
+            #endif
+        }
+    }
+    @Published var audioDelayMs: Int32 = 0
+    @Published var subtitleDelayMs: Int32 = 0
+    @Published var selectedAudioId: String?
+    @Published var selectedSubtitleId: String?
+    @Published var activeMarker: MediaMarker?
+    @Published var autoSkipCountdown: Int?
+    @Published var sleepTimerMinutesRemaining: Int?
+    @Published var osdToast: String?
+    @Published var playbackError: String?
+    @Published var backendName: String = "AVFoundation"
+    @Published var usesMpvBackend = false
+
+    let avPlayer = AVPlayer()
+    #if os(macOS)
+    let mpvBackend = MpvBackend()
+    #elseif os(iOS)
+    let mpvBackend = MobileMpv()
+    @Published private(set) var audioOnly = false
+    private var expectsVideo = false
+    private var protectedStream = false
+    #endif
+
+    private var avTimeObserver: Any?
+    private var avPlaybackObserver: NSKeyValueObservation?
+    private var avNotifications: Set<AnyCancellable> = []
+    private var preparationTask: Task<Void, Never>?
+    private var retryPlexStart = false
+    private var stallTask: Task<Void, Never>?
+    private var avSession: PlaybackSessionInfo?
+    private var pendingHLS: URL?
+    private var preferredURL: URL?
+    private var initialSeekPending = false
+    @Published private(set) var avAudio: AVMediaSelectionGroup?
+    @Published private(set) var avSubtitles: AVMediaSelectionGroup?
+    @Published private(set) var usingHLS = false
+    private var avStatusObserver: NSKeyValueObservation?
+    private var mpvPollTimer: Timer?
+    private var sleepTimer: Timer?
+    private var sleepAtEndOfVideo = false
+    private var markers: [MediaMarker] = []
+    private var serverMarkers: [MediaMarker] = []
+    @Published private(set) var currentChapters: [Chapter] = []
+    private var episodePlayback = false
+    private var knownDurationMs: Int64 = 0
+    private var embeddedChaptersLoaded = false
+    private var chapterChecks = 0
+    private var observedMarker: MediaMarker?
+    private var dismissedMarker: MediaMarker?
+    private var markerEnteredAt: Date?
+    private var audioStreams: [MediaStream] = []
+    private var subtitleStreams: [MediaStream] = []
+    private var lastReportedMs: Int64 = -1
+    private var hasNotifiedEnded = false
+    private var currentSettings: AppSettings?
+    private var onProgressReport: ((Int64, Int64, String) -> Void)?
+    private var onEnded: (() -> Void)?
+
+    private static let avNativeContainers: Set<String> = [
+        "mp4", "mov", "m4v", "m3u8", "hls", "mp3", "aac", "flac", "alac", "wav", "m4a"
+    ]
+
+    func load(
+        session: PlaybackSessionInfo,
+        settings: AppSettings,
+        version: MediaVersion? = nil,
+        isEpisode: Bool = false,
+        audioOnly: Bool = false,
+        durationMs: Int64 = 0,
+        onProgress: @escaping (Int64, Int64, String) -> Void,
+        onEnded: @escaping () -> Void
+    ) {
+        stop()
+        self.serverMarkers = session.markers
+        self.currentChapters = session.chapters
+        self.episodePlayback = isEpisode
+        self.knownDurationMs = durationMs
+        self.embeddedChaptersLoaded = false
+        self.chapterChecks = 0
+        self.markers = SkipMarkers.resolve(chapters: session.chapters, markers: session.markers, durationMs: durationMs, isEpisode: isEpisode)
+        self.audioStreams = session.audioStreams
+        self.subtitleStreams = session.subtitleStreams
+        self.currentSettings = settings
+        self.onProgressReport = onProgress
+        self.onEnded = onEnded
+        self.hasNotifiedEnded = false
+        self.playbackError = nil
+        self.isBuffering = true
+        self.selectedAudioId = session.audioStreams.first(where: { $0.isSelected })?.id ?? session.audioStreams.first?.id
+        self.selectedSubtitleId = session.subtitleStreams.first(where: { $0.isSelected })?.id
+
+        #if os(macOS)
+        if LibMpvLoader.shared.isAvailable {
+            let initialAudioIdx = session.audioStreams.firstIndex(where: { $0.id == self.selectedAudioId })
+            let embeddedSubs = session.subtitleStreams.filter { !$0.isExternal }
+            let selectedSub = session.subtitleStreams.first(where: { $0.id == self.selectedSubtitleId })
+            let initialSubIdx = selectedSub.flatMap { sub in
+                sub.isExternal ? nil : embeddedSubs.firstIndex(where: { $0.id == sub.id })
+            }
+            let initialExtSub = (selectedSub?.isExternal == true) ? selectedSub?.externalUrl : nil
+
+            if mpvBackend.start(
+                url: session.streamUrl,
+                headers: session.headers,
+                resumeMs: session.resumePositionMs,
+                settings: settings,
+                initialAudioOrdinal: initialAudioIdx,
+                initialSubtitleOrdinal: initialSubIdx,
+                externalSubtitleUrl: initialExtSub
+            ) {
+                usesMpvBackend = true
+                backendName = "libmpv (VideoToolbox)"
+                isPlaying = true
+                startMpvPolling()
+                showToast(session.isOffline ? "Offline • libmpv" : (session.isDirectPlay ? "Direct Play • libmpv" : "Transcode • libmpv"))
+                return
+            }
+        }
+        #endif
+
+        // AVFoundation path (iOS, tvOS, or macOS fallback without libmpv)
+        usesMpvBackend = false
+        avSession = session
+        let defaults = settings.playbackDefaults
+        videoZoom = max(0.5, min(3, defaults.zoom))
+        videoFit = defaults.fit
+        playbackSpeed = max(0.25, min(3, defaults.speed))
+        volume = min(1, max(0, defaults.volume))
+        avPlayer.volume = Float(volume)
+        avPlayer.isMuted = isMuted
+        audioDelayMs = defaults.audioDelayMs
+        subtitleDelayMs = defaults.subtitleDelayMs
+        currentTimeMs = session.resumePositionMs > 3000 ? session.resumePositionMs : 0
+        self.durationMs = durationMs
+        let container = (session.container ?? "").lowercased()
+        let video = version?.videoCodec?.lowercased() ?? ""
+        let audio = (session.audioStreams.first(where: { $0.isSelected })?.codec ?? version?.audioCodec ?? "").lowercased()
+        let needsConversion = !Self.avNativeContainers.contains(container)
+            || ["vp8", "vp9", "mpeg2video", "vc1", "wmv3", "vvc", "vvc1", "h266", "vvi1"].contains(video)
+            || ["truehd", "dts", "dca", "dts-hd", "vorbis"].contains(audio)
+        let direct = URL(string: session.streamUrl)
+        if !session.isOffline, needsConversion, let hls = session.hlsStreamUrl, !hls.isEmpty {
+            preferredURL = URL(string: hls) ?? direct
+        } else {
+            preferredURL = direct
+        }
+        #if os(iOS)
+        // Plex also indexes audio-only parts in movie and TV sections.
+        // Never discard video merely because the summary lacks its codec.
+        self.audioOnly = audioOnly || (video.isEmpty && !audio.isEmpty &&
+            version?.streams.contains { $0.kind == .video } == false &&
+            (version?.streams.contains { $0.kind == .audio } == true || ["ac3", "dts"].contains(container)))
+        expectsVideo = !video.isEmpty || version?.streams.contains { $0.kind == .video } == true
+        protectedStream = video == "encv" || audio == "enca" || version?.audioCodec?.lowercased() == "enca"
+        if session.isDirectPlay && !["m3u8", "hls"].contains(container) {
+            let sound = AVAudioSession.sharedInstance()
+            try? sound.setCategory(.playback, mode: self.audioOnly ? .default : .moviePlayback)
+            try? sound.setActive(true)
+            if mpvBackend.start(session: session, settings: settings, muted: isMuted, audioOnly: self.audioOnly) {
+                usesMpvBackend = true
+                usingHLS = false
+                backendName = "libmpv"
+                isPlaying = true
+                if !self.audioOnly {
+                    mpvBackend.fit(videoFit)
+                    setZoom(videoZoom, notify: false)
+                }
+                startMpvPolling()
+                return
+            }
+        }
+        #endif
+        beginPlayback(restarting: false)
+    }
+
+    func retryPlayback() { beginPlayback(restarting: true) }
+
+    private func beginPlayback(restarting: Bool) {
+        guard let session = avSession, let url = preferredURL else {
+            isBuffering = false
+            playbackError = "The server did not provide a playable address."
+            return
+        }
+        #if !os(macOS)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+        pendingHLS = nil
+        if !session.isOffline, let hls = session.hlsStreamUrl, !hls.isEmpty, hls != url.absoluteString {
+            pendingHLS = URL(string: hls)
+        }
+        retryPlexStart = !restarting
+        startAVItem(url, session: session, restarting: restarting)
+    }
+
+    private func startAVItem(_ url: URL, session: PlaybackSessionInfo, restarting: Bool = false) {
+        clearAVObservers()
+        playbackError = nil
+        isBuffering = true
+        isPlaying = true
+        hasNotifiedEnded = false
+        initialSeekPending = currentTimeMs > 0
+        usingHLS = url.pathExtension.lowercased() == "m3u8"
+        backendName = usingHLS ? "AVFoundation · HLS" : "AVFoundation"
+        guard let plex = PlexHLS(url, restarting: restarting) else {
+            attachAVItem(url, session: session)
+            return
+        }
+        avPlayer.replaceCurrentItem(with: nil)
+        preparationTask = Task { [weak self] in
+            await plex.prepare()
+            guard !Task.isCancelled else { return }
+            self?.attachAVItem(plex.playlist, session: session)
+        }
+    }
+
+    private func attachAVItem(_ url: URL, session: PlaybackSessionInfo) {
+        let fields = Dictionary(session.headers.map { ($0.key, $0.value) }, uniquingKeysWith: { _, last in last })
+        let asset = AVURLAsset(url: url, options: fields.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": fields])
+        let item = AVPlayerItem(asset: asset)
+        avPlayer.replaceCurrentItem(with: item)
+        setupAVObservers(item)
+        monitorStall(item)
+        avStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.avPlayer.currentItem === item else { return }
+                switch item.status {
+                case .readyToPlay:
+                    if self.initialSeekPending {
+                        await self.avPlayer.seek(to: CMTime(value: self.currentTimeMs, timescale: 1000))
+                        guard self.avPlayer.currentItem === item else { return }
+                        self.initialSeekPending = false
+                    }
+                    #if os(iOS)
+                    if self.expectsVideo && !self.usingHLS && self.pendingHLS != nil,
+                       let tracks = try? await asset.loadTracks(withMediaType: .video), tracks.isEmpty {
+                        self.failAVItem(item)
+                        return
+                    }
+                    guard self.avPlayer.currentItem === item else { return }
+                    #endif
+                    if self.isPlaying { self.avPlayer.rate = Float(self.playbackSpeed) }
+                    let audio = try? await asset.loadMediaSelectionGroup(for: .audible)
+                    let subtitles = try? await asset.loadMediaSelectionGroup(for: .legible)
+                    guard self.avPlayer.currentItem === item else { return }
+                    self.avAudio = audio
+                    self.avSubtitles = subtitles
+                case .failed:
+                    self.failAVItem(item)
+                default: break
+                }
+            }
+        }
+    }
+
+    private func monitorStall(_ item: AVPlayerItem) {
+        stallTask?.cancel()
+        stallTask = Task { [weak self, weak item] in
+            try? await Task.sleep(for: .seconds(25))
+            guard !Task.isCancelled, let self, let item, self.isBuffering, self.isPlaying else { return }
+            self.failAVItem(item)
+        }
+    }
+
+    private func failAVItem(_ item: AVPlayerItem) {
+        guard avPlayer.currentItem === item else { return }
+        // Consume the alternate once. Never bounce back to a broken direct URL.
+        if let hls = pendingHLS, let session = avSession {
+            pendingHLS = nil
+            startAVItem(hls, session: session)
+            return
+        }
+        if retryPlexStart, let session = avSession, let url = (item.asset as? AVURLAsset)?.url,
+           PlexHLS(url) != nil {
+            retryPlexStart = false
+            startAVItem(url, session: session, restarting: true)
+            return
+        }
+        clearAVObservers()
+        avPlayer.replaceCurrentItem(with: nil)
+        isBuffering = false
+        isPlaying = false
+        #if os(iOS)
+        if protectedStream {
+            playbackError = "This version is marked as encrypted. Choose an unprotected version or use the service that provided it."
+            return
+        }
+        #endif
+        playbackError = avSession?.isOffline == true
+            ? "This download could not be played. Check that the file is available in a supported format."
+            : "Check your server connection and whether the server can convert this video."
+    }
+
+    func selectAVTrack(_ option: AVMediaSelectionOption?, in group: AVMediaSelectionGroup) {
+        avPlayer.currentItem?.select(option, in: group)
+        objectWillChange.send()
+    }
+
+    private func clearAVObservers() {
+        preparationTask?.cancel()
+        preparationTask = nil
+        stallTask?.cancel()
+        stallTask = nil
+        avNotifications.removeAll()
+        avStatusObserver?.invalidate()
+        avStatusObserver = nil
+        avPlaybackObserver?.invalidate()
+        avPlaybackObserver = nil
+        if let obs = avTimeObserver {
+            avPlayer.removeTimeObserver(obs)
+            avTimeObserver = nil
+        }
+        avAudio = nil
+        avSubtitles = nil
+    }
+
+    // MARK: - libmpv Polling
+
+    #if os(macOS) || os(iOS)
+    private func startMpvPolling() {
+        mpvPollTimer?.invalidate()
+        mpvPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.usesMpvBackend else { return }
+                #if os(iOS)
+                if self.mpvBackend.failed(video: !self.audioOnly) {
+                    self.mpvPollTimer?.invalidate()
+                    self.mpvBackend.stop()
+                    self.usesMpvBackend = false
+                    self.beginPlayback(restarting: false)
+                    return
+                }
+                guard self.mpvBackend.ready else { return }
+                #endif
+                if let posSec = self.mpvBackend.getDouble("time-pos"), posSec.isFinite {
+                    self.currentTimeMs = max(0, Int64(posSec * 1000))
+                }
+                if let durSec = self.mpvBackend.getDouble("duration"), durSec.isFinite, durSec > 0 {
+                    self.durationMs = Int64(durSec * 1000)
+                }
+                if let paused = self.mpvBackend.getFlag("pause") {
+                    self.isPlaying = !paused
+                }
+                let pausedForCache = self.mpvBackend.getFlag("paused-for-cache") ?? false
+                let coreIdle = self.mpvBackend.getFlag("core-idle") ?? false
+                self.isBuffering = pausedForCache || (coreIdle && self.durationMs == 0)
+
+                self.loadEmbeddedChaptersIfReady()
+                if let settings = self.currentSettings {
+                    self.updateActiveMarker(settings: settings)
+                }
+
+                if self.durationMs > 0 && (self.lastReportedMs < 0 || abs(self.currentTimeMs - self.lastReportedMs) >= 10_000) {
+                    self.lastReportedMs = self.currentTimeMs
+                    self.onProgressReport?(self.currentTimeMs, self.durationMs, self.isPlaying ? "playing" : "paused")
+                }
+
+                if let eof = self.mpvBackend.getFlag("eof-reached"), eof, !self.hasNotifiedEnded, self.durationMs > 0 {
+                    self.hasNotifiedEnded = true
+                    self.isPlaying = false
+                    self.onProgressReport?(self.durationMs, self.durationMs, "stopped")
+                    if !self.sleepAtEndOfVideo {
+                        self.onEnded?()
+                    } else {
+                        self.showToast("Sleep Timer: Playback Stopped")
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    // MARK: - AVPlayer Observers
+
+    private func setupAVObservers(_ item: AVPlayerItem) {
+        avPlaybackObserver = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.avPlayer.currentItem === item, item.status == .readyToPlay,
+                      !self.initialSeekPending else { return }
+                self.isBuffering = self.avPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                self.isPlaying = self.avPlayer.timeControlStatus != .paused
+                if self.isBuffering { self.monitorStall(item) } else { self.stallTask?.cancel() }
+            }
+        }
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        avTimeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self, self.avPlayer.currentItem === item, item.status == .readyToPlay,
+                      !self.initialSeekPending, !self.isBuffering, !self.hasNotifiedEnded else { return }
+                let secs = CMTimeGetSeconds(time)
+                if secs.isFinite && secs >= 0 {
+                    self.currentTimeMs = Int64(secs * 1000)
+                }
+                if let dur = self.avPlayer.currentItem?.duration, dur.isNumeric {
+                    let durSecs = CMTimeGetSeconds(dur)
+                    if durSecs.isFinite && durSecs > 0 {
+                        self.durationMs = Int64(durSecs * 1000)
+                    }
+                }
+                if let settings = self.currentSettings {
+                    self.updateActiveMarker(settings: settings)
+                }
+                if self.durationMs > 0 && (self.lastReportedMs < 0 || abs(self.currentTimeMs - self.lastReportedMs) >= 10_000) {
+                    self.lastReportedMs = self.currentTimeMs
+                    self.onProgressReport?(self.currentTimeMs, self.durationMs, self.isPlaying ? "playing" : "paused")
+                }
+            }
+        }
+
+        NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .sink { [weak self] _ in Task { @MainActor in self?.failAVItem(item) } }
+            .store(in: &avNotifications)
+        NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.avPlayer.currentItem === item, !self.hasNotifiedEnded else { return }
+                    self.hasNotifiedEnded = true
+                    self.isPlaying = false
+                    self.currentTimeMs = self.durationMs
+                    self.onProgressReport?(self.durationMs, self.durationMs, "stopped")
+                    if !self.sleepAtEndOfVideo { self.onEnded?() }
+                    else { self.showToast("Sleep Timer: Playback Stopped") }
+                }
+            }.store(in: &avNotifications)
+    }
+
+    func updateSettings(_ settings: AppSettings) {
+        currentSettings = settings
+        observedMarker = nil
+        updateActiveMarker(settings: settings)
+    }
+
+    private func updateActiveMarker(settings: AppSettings) {
+        let found = SkipMarkers.active(at: currentTimeMs, markers: markers, settings: settings)
+        if found != observedMarker {
+            observedMarker = found
+            dismissedMarker = nil
+            markerEnteredAt = nil
+        }
+        guard let marker = found, marker != dismissedMarker else {
+            activeMarker = nil
+            autoSkipCountdown = nil
+            return
+        }
+        activeMarker = marker
+        guard settings.skipMode(for: marker.kind) == .autoSkip else {
+            autoSkipCountdown = nil
+            return
+        }
+        guard isPlaying, !isBuffering else {
+            markerEnteredAt = nil
+            autoSkipCountdown = nil
+            return
+        }
+        if markerEnteredAt == nil { markerEnteredAt = Date() }
+        let remaining = Double(settings.autoSkipDelaySeconds ?? 5) - Date().timeIntervalSince(markerEnteredAt ?? Date())
+        autoSkipCountdown = max(0, Int(ceil(remaining)))
+        if remaining <= 0 { skipActiveMarker() }
+    }
+
+    #if os(macOS) || os(iOS)
+    private func loadEmbeddedChaptersIfReady() {
+        guard !embeddedChaptersLoaded, chapterChecks < 40, durationMs > 0 else { return }
+        chapterChecks += 1
+        guard let countValue = mpvBackend.getDouble("chapter-list/count"), countValue.isFinite,
+              countValue > 0, countValue <= 1000 else { return }
+        let count = Int(countValue)
+        var embedded: [Chapter] = []
+        for index in 0..<count {
+            guard let seconds = mpvBackend.getDouble("chapter-list/\(index)/time"), seconds.isFinite, seconds >= 0 else { continue }
+            embedded.append(Chapter(id: "embedded-\(index)", title: mpvBackend.getString("chapter-list/\(index)/title") ?? "",
+                startMs: Int64(seconds * 1000), endMs: 0, thumbUrl: nil))
+        }
+        guard !embedded.isEmpty else { return }
+        embeddedChaptersLoaded = true
+        if currentChapters.isEmpty { currentChapters = embedded }
+        let runtime = max(knownDurationMs, durationMs)
+        let fromServer = SkipMarkers.resolve(chapters: currentChapters, markers: serverMarkers, durationMs: runtime, isEpisode: episodePlayback)
+        let fromFile = SkipMarkers.resolve(chapters: embedded, markers: serverMarkers, durationMs: runtime, isEpisode: episodePlayback)
+        let knownKinds = Set(fromServer.map(\.kind))
+        markers = fromServer + fromFile.filter { !knownKinds.contains($0.kind) }
+        if markers.contains(where: { $0.kind == .recap || $0.kind == .intro }) { markers.removeAll { $0.kind == .openingChapter } }
+        markers.sort { $0.startMs < $1.startMs }
+    }
+    #endif
+
+    // MARK: - Playback Controls
+
+    func togglePlayPause() {
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            if hasNotifiedEnded { seek(toMs: 0) }
+            let nextPaused = isPlaying
+            mpvBackend.setFlag("pause", nextPaused)
+            isPlaying = !nextPaused
+            showToast(isPlaying ? "Playing" : "Paused")
+            onProgressReport?(currentTimeMs, durationMs, isPlaying ? "playing" : "paused")
+            return
+        }
+        #endif
+        guard avPlayer.currentItem?.status == .readyToPlay else { return }
+        if isPlaying {
+            avPlayer.pause()
+            isPlaying = false
+        } else {
+            if hasNotifiedEnded { seek(toMs: 0) }
+            avPlayer.rate = Float(playbackSpeed)
+            isPlaying = true
+        }
+        onProgressReport?(currentTimeMs, durationMs, isPlaying ? "playing" : "paused")
+    }
+
+    func seek(toMs ms: Int64) {
+        let clamped = max(0, durationMs > 0 ? min(ms, durationMs) : ms)
+        if clamped < durationMs { hasNotifiedEnded = false }
+        currentTimeMs = clamped
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            mpvBackend.command(["seek", String(format: "%.3f", Double(clamped) / 1000.0), "absolute"])
+            return
+        }
+        #endif
+        avPlayer.seek(to: CMTime(value: clamped, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func seekRelative(seconds: Double) {
+        seek(toMs: currentTimeMs + Int64(seconds * 1000))
+        #if !os(iOS)
+        showToast(seconds >= 0 ? "+\(Int(seconds))s" : "\(Int(seconds))s")
+        #endif
+    }
+
+    func setSpeed(_ speed: Double) {
+        playbackSpeed = max(0.25, min(8.0, speed))
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            mpvBackend.setDouble("speed", playbackSpeed)
+            showToast(String(format: "Speed %gx", playbackSpeed))
+            return
+        }
+        #endif
+        if isPlaying { avPlayer.rate = Float(playbackSpeed) }
+        showToast(String(format: "Speed %gx", playbackSpeed))
+    }
+
+    func setZoom(_ scale: Double, notify: Bool = true) {
+        guard scale.isFinite else { return }
+        videoZoom = max(0.5, min(3.0, scale))
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            // mpv video-zoom uses log2 scale (0 = 100%, 1 = 200%, -1 = 50%)
+            mpvBackend.setDouble("video-zoom", log2(videoZoom))
+        }
+        #endif
+        if notify { showToast("Zoom \(Int((videoZoom * 100).rounded()))%") }
+    }
+
+    func setVolume(_ vol: Double) {
+        volume = max(0.0, min(1.0, vol))
+        if volume > 0 && isMuted {
+            isMuted = false
+            #if os(macOS) || os(iOS)
+            if usesMpvBackend { mpvBackend.setFlag("mute", false) }
+            #endif
+            avPlayer.isMuted = false
+        }
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            mpvBackend.setDouble("volume", volume * 100.0)
+            return
+        }
+        #endif
+        avPlayer.volume = Float(volume)
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            mpvBackend.setFlag("mute", isMuted)
+            showToast(isMuted ? "Muted" : "Unmuted")
+            return
+        }
+        #endif
+        avPlayer.isMuted = isMuted
+        showToast(isMuted ? "Muted" : "Unmuted")
+    }
+
+    func selectAudioStream(_ stream: MediaStream, ordinal: Int) {
+        selectedAudioId = stream.id
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            mpvBackend.setString("aid", String(ordinal + 1))
+        }
+        #endif
+        showToast("Audio: \(stream.displayTitle)")
+    }
+
+    func selectSubtitleStream(_ stream: MediaStream?, ordinal: Int?) {
+        selectedSubtitleId = stream?.id
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            if let stream {
+                if stream.isExternal, let url = stream.externalUrl {
+                    mpvBackend.command(["sub-add", url, "select"])
+                } else {
+                    let embeddedSubs = subtitleStreams.filter { !$0.isExternal }
+                    if let embIdx = embeddedSubs.firstIndex(where: { $0.id == stream.id }) {
+                        mpvBackend.setString("sid", String(embIdx + 1))
+                    } else if let ordinal {
+                        mpvBackend.setString("sid", String(ordinal + 1))
+                    }
+                }
+            } else {
+                mpvBackend.setString("sid", "no")
+            }
+        }
+        #endif
+        showToast(stream.map { "Subtitles: \($0.displayTitle)" } ?? "Subtitles Off")
+    }
+
+    func setAudioDelay(ms: Int32) {
+        audioDelayMs = ms
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend {
+            mpvBackend.setDouble("audio-delay", Double(ms) / 1000.0)
+        }
+        #endif
+    }
+
+    func setSubtitleDelay(ms: Int32) {
+        subtitleDelayMs = ms
+        #if os(macOS) || os(iOS)
+        if usesMpvBackend { mpvBackend.setDouble("sub-delay", Double(ms) / 1000) }
+        #endif
+    }
+
+    func skipActiveMarker() {
+        guard let m = activeMarker else { return }
+        dismissedMarker = m
+        activeMarker = nil
+        autoSkipCountdown = nil
+        seek(toMs: m.endMs)
+        showToast(m.kind.skippedLabel)
+    }
+
+    func dismissSkipMarker() {
+        dismissedMarker = activeMarker
+        activeMarker = nil
+        autoSkipCountdown = nil
+    }
+
+    func setSleepTimer(minutes: Int?, endOfVideo: Bool = false) {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepAtEndOfVideo = endOfVideo
+        if endOfVideo {
+            sleepTimerMinutesRemaining = 0
+            showToast("Sleep at End of Video")
+            return
+        }
+        guard let mins = minutes, mins > 0 else {
+            sleepTimerMinutesRemaining = nil
+            showToast("Sleep Timer Off")
+            return
+        }
+        sleepTimerMinutesRemaining = mins
+        showToast("Sleep Timer: \(mins)m")
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let rem = self.sleepTimerMinutesRemaining else { return }
+                if rem <= 1 {
+                    self.sleepTimer?.invalidate()
+                    self.sleepTimerMinutesRemaining = nil
+                    if self.isPlaying { self.togglePlayPause() }
+                    self.showToast("Sleep Timer: Paused")
+                } else {
+                    self.sleepTimerMinutesRemaining = rem - 1
+                }
+            }
+        }
+    }
+
+    func showToast(_ message: String) {
+        osdToast = message
+        Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if osdToast == message {
+                osdToast = nil
+            }
+        }
+    }
+
+    func stop() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        mpvPollTimer?.invalidate()
+        mpvPollTimer = nil
+        clearAVObservers()
+        avSession = nil
+        preferredURL = nil
+        pendingHLS = nil
+        if durationMs > 0 && !hasNotifiedEnded && lastReportedMs >= 0 {
+            onProgressReport?(currentTimeMs, durationMs, "stopped")
+        }
+        onProgressReport = nil
+        onEnded = nil
+        activeMarker = nil
+        observedMarker = nil
+        dismissedMarker = nil
+        markerEnteredAt = nil
+        autoSkipCountdown = nil
+        currentTimeMs = 0
+        durationMs = 0
+        lastReportedMs = -1
+        #if os(macOS) || os(iOS)
+        mpvBackend.stop()
+        usesMpvBackend = false
+        #endif
+        sleepAtEndOfVideo = false
+        sleepTimerMinutesRemaining = nil
+        avPlayer.pause()
+        avPlayer.replaceCurrentItem(with: nil)
+        isPlaying = false
+        isBuffering = false
+    }
+}
+
+// MARK: - Native Video Surface (libmpv OpenGL on macOS, AVPlayer on iOS/tvOS/fallback)
+
+#if os(macOS)
+struct MpvVideoSurfaceView: NSViewRepresentable {
+    let mpvLayer: MpvOpenGLLayer
+
+    func makeNSView(context: Context) -> MpvHostNSView {
+        MpvHostNSView(mpvLayer: mpvLayer)
+    }
+
+    func updateNSView(_ nsView: MpvHostNSView, context: Context) {
+        nsView.mpvLayer.setNeedsDisplay()
+    }
+}
+
+struct NativeVideoSurfaceView: NSViewRepresentable {
+    let player: AVPlayer
+    let zoom: Double
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        view.controlsStyle = .none
+        view.videoGravity = .resizeAspect
+        view.allowsPictureInPicturePlayback = true
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        nsView.player = player
+        if let layer = nsView.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.sublayerTransform = abs(zoom - 1.0) > 0.005
+                ? CATransform3DMakeScale(zoom, zoom, 1)
+                : CATransform3DIdentity
+            CATransaction.commit()
+        }
+    }
+}
+#else
+struct NativeVideoSurfaceView: UIViewControllerRepresentable {
+    let player: AVPlayer
+    let fit: VideoFit
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        vc.player = player
+        // Cinlum owns transport, tracks and Watch Together controls.
+        vc.showsPlaybackControls = false
+        #if !os(tvOS)
+        vc.allowsVideoFrameAnalysis = false
+        vc.allowsPictureInPicturePlayback = true
+        #endif
+        vc.view.backgroundColor = .black
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        uiViewController.player = player
+        switch fit {
+        case .fit: uiViewController.videoGravity = .resizeAspect
+        case .fill: uiViewController.videoGravity = .resizeAspectFill
+        case .stretch: uiViewController.videoGravity = .resize
+        }
+    }
+}
+#endif

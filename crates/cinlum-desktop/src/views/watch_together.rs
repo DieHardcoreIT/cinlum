@@ -1,0 +1,447 @@
+use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px, rgba};
+
+use crate::app::CinlumApp;
+use crate::theme::Palette;
+use crate::views::{
+    badge_pill, danger_button, icon_only_button, primary_icon_button, secondary_button,
+    secondary_icon_button, toggle_switch,
+};
+
+pub fn render_watch_together(
+    this: &CinlumApp,
+    p: Palette,
+    cx: &mut Context<CinlumApp>,
+) -> AnyElement {
+    let mut page = div()
+        .id("wt-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .p(px(super::PAGE_INSET))
+        .pt(px(super::PAGE_TOP_PADDING))
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(super::page_title("Open Watch Party", p))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(p.text_muted)
+                        .child("Watch movies and shows in sync with friends on Cinlum or any Open Watch Party app."),
+                ),
+        );
+
+    if let Some(room) = &this.secondary.wt_state {
+        let code_copy = room.room_code.clone();
+        let locked = room.is_locked;
+        let allow_all = room.shared_control;
+        let is_host = room.is_host;
+        let room_clone = room.clone();
+
+        let participants: Vec<AnyElement> = room
+            .participants
+            .iter()
+            .map(|peer| {
+                let peer_id = peer.peer_id.clone();
+                let peer_id_kick = peer.peer_id.clone();
+                div()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(SharedString::from(peer.display_name.clone())),
+                            )
+                            .when(peer.is_host, |el| {
+                                el.child(badge_pill("HOST", p.accent, p.accent_text))
+                            })
+                            .child(badge_pill(
+                                peer.player_state.to_uppercase(),
+                                p.elevated,
+                                p.text_muted,
+                            )),
+                    )
+                    .when(is_host && !peer.is_host, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(secondary_button(
+                                    SharedString::from(format!("wt-xfer-{}", peer.peer_id)),
+                                    "Make Host",
+                                    p,
+                                    move |app, _, cx| {
+                                        app.engine.wt_transfer_host(peer_id.clone());
+                                        app.sync_wt_state(cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(danger_button(
+                                    SharedString::from(format!("wt-kick-{}", peer.peer_id)),
+                                    "Kick",
+                                    p,
+                                    move |app, _, cx| {
+                                        app.engine.wt_kick_participant(peer_id_kick.clone());
+                                        app.sync_wt_state(cx);
+                                    },
+                                    cx,
+                                )),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        page = page.child(
+            div()
+                .p(px(22.0))
+                .rounded(px(14.0))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_strong)
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(px(22.0))
+                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                        .text_color(crate::theme::accent_ink(p))
+                                        .child(SharedString::from(room.room_code.clone())),
+                                )
+                                .child(badge_pill(
+                                    if room.is_connected {
+                                        "CONNECTED"
+                                    } else {
+                                        "RECONNECTING"
+                                    },
+                                    if room.is_connected {
+                                        rgba(0x22C55E28)
+                                    } else {
+                                        rgba(0xF59E0B28)
+                                    },
+                                    if room.is_connected {
+                                        p.success
+                                    } else {
+                                        p.warning
+                                    },
+                                ))
+                                .when(locked, |el| {
+                                    el.child(badge_pill("LOCKED", rgba(0xEF444428), p.danger))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(secondary_icon_button(
+                                    "wt-copy-code",
+                                    Some("icons/copy.svg"),
+                                    "Copy Code",
+                                    p,
+                                    move |app, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            code_copy.clone(),
+                                        ));
+                                        app.toast = Some("Copied Watch Party code".into());
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .when(is_host, |el| {
+                                    el.child(secondary_icon_button(
+                                        "wt-lock-toggle",
+                                        Some("icons/lock.svg"),
+                                        if locked { "Unlock" } else { "Lock" },
+                                        p,
+                                        move |app, _, cx| {
+                                            app.engine.wt_toggle_lock(!locked);
+                                            app.sync_wt_state(cx);
+                                        },
+                                        cx,
+                                    ))
+                                    .child(secondary_button(
+                                        "wt-ctrl-toggle",
+                                        if allow_all {
+                                            "Control: Everyone"
+                                        } else {
+                                            "Control: Host Only"
+                                        },
+                                        p,
+                                        move |app, _, cx| {
+                                            app.engine.wt_set_shared_control(!allow_all);
+                                            app.sync_wt_state(cx);
+                                        },
+                                        cx,
+                                    ))
+                                })
+                                .child(danger_button(
+                                    "wt-leave-btn",
+                                    if is_host { "End Party" } else { "Leave Room" },
+                                    p,
+                                    move |app, _, cx| {
+                                        if is_host {
+                                            app.engine.wt_end_room();
+                                        } else {
+                                            app.engine.wt_leave_room();
+                                        }
+                                        app.sync_wt_state(cx);
+                                    },
+                                    cx,
+                                )),
+                        ),
+                )
+                .when_some(room.current_title.clone(), |el, title| {
+                    el.child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(p.elevated)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(SharedString::from(format!("Room Media: {title}"))),
+                            )
+                            .child(primary_icon_button(
+                                "wt-open-media",
+                                Some("icons/play.svg"),
+                                "Watch Together",
+                                p,
+                                move |app, window, cx| {
+                                    app.open_wt_room_media(room_clone.clone(), window, cx)
+                                },
+                                cx,
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text_subtle)
+                                .child(SharedString::from(format!(
+                                    "PARTICIPANTS ({})",
+                                    room.participants.len()
+                                ))),
+                        )
+                        .children(participants),
+                ),
+        );
+    } else {
+        // Two-card Host + Join layout
+        page = page.child(
+            div()
+                .flex()
+                .gap(px(20.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .p(px(20.0))
+                        .rounded(px(14.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("Host a Room"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.text_muted)
+                                .child("Automatically picks the fastest Open Watch Party relay (NA, EU, Asia) or your custom relay."),
+                        )
+                        .child(this.wt_display_name_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(p.text)
+                                        .child("Allow Everyone to Control Playback"),
+                                )
+                                .child(toggle_switch(
+                                    "wt-allow-all-toggle",
+                                    this.wt_allow_everyone,
+                                    p,
+                                    |app, _, cx| {
+                                        app.wt_allow_everyone = !app.wt_allow_everyone;
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(primary_icon_button(
+                            "wt-create-room-btn",
+                            Some("icons/plus.svg"),
+                            "Create Watch Party",
+                            p,
+                            |app, _, cx| app.wt_create_room(cx),
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .p(px(20.0))
+                        .rounded(px(14.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("Join a Room"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.text_muted)
+                                .child("Enter a 6-character code (like K7M-Q2X) shared by a friend."),
+                        )
+                        .child(this.wt_room_code_input.clone())
+                        .child(primary_icon_button(
+                            "wt-join-room-btn",
+                            Some("icons/users.svg"),
+                            "Join Room",
+                            p,
+                            |app, window, cx| app.wt_join_room(None, window, cx),
+                            cx,
+                        )),
+                ),
+        );
+
+        if !this.secondary.wt_recent.is_empty() {
+            let recent_rows: Vec<AnyElement> = this
+                .secondary
+                .wt_recent
+                .iter()
+                .map(|r| {
+                    let code = r.code.clone();
+                    let code_del = r.code.clone();
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(crate::theme::accent_ink(p))
+                                        .child(SharedString::from(r.formatted_code.clone())),
+                                )
+                                .when_some(r.last_title.clone(), |el, t| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_muted)
+                                            .child(SharedString::from(t)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(secondary_button(
+                                    SharedString::from(format!("wt-rejoin-{}", r.code)),
+                                    "Rejoin",
+                                    p,
+                                    move |app, window, cx| {
+                                        app.wt_join_room(Some(code.clone()), window, cx)
+                                    },
+                                    cx,
+                                ))
+                                .child(icon_only_button(
+                                    SharedString::from(format!("wt-delrec-{}", r.code)),
+                                    "icons/trash.svg",
+                                    p,
+                                    move |app, _, cx| {
+                                        let _ = app.engine.wt_remove_recent_room(code_del.clone());
+                                        app.sync_wt_state(cx);
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.text)
+                            .child("Recent Rooms"),
+                    )
+                    .children(recent_rows),
+            );
+        }
+    }
+
+    page.into_any_element()
+}

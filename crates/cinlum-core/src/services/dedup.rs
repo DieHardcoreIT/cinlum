@@ -1,0 +1,349 @@
+use crate::models::{Hub, MediaItem, MediaType, ServerCopyRef};
+use std::collections::{HashMap, HashSet};
+
+fn normalized(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn keys(item: &MediaItem) -> Vec<String> {
+    let scope = match item.media_type {
+        MediaType::Episode | MediaType::Season => format!(
+            "{:?}:{:?}:{:?}",
+            item.media_type, item.parent_index_number, item.index_number
+        ),
+        _ => format!("{:?}", item.media_type),
+    };
+    let mut keys = vec![format!("copy:{}:{}", item.server_id, item.id)];
+    for (provider, id) in [
+        ("imdb", &item.external_ids.imdb),
+        ("tmdb", &item.external_ids.tmdb),
+        ("tvdb", &item.external_ids.tvdb),
+        ("plex", &item.external_ids.plex_guid),
+    ] {
+        if let Some(id) = id.as_ref().filter(|s| !s.is_empty()) {
+            keys.push(format!("{scope}:{provider}:{id}"));
+        }
+    }
+    let series = if matches!(item.media_type, MediaType::Episode | MediaType::Season) {
+        item.grandparent_title
+            .as_deref()
+            .or(item.parent_title.as_deref())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    keys.push(format!(
+        "{scope}:title:{}:{}:{:?}",
+        normalized(series),
+        normalized(&item.title),
+        item.year
+    ));
+    keys
+}
+
+fn add_copy(existing: &mut MediaItem, copy: ServerCopyRef) {
+    if (existing.server_id != copy.server_id || existing.id != copy.item_id)
+        && !existing
+            .alternate_copies
+            .iter()
+            .any(|c| c.server_id == copy.server_id && c.item_id == copy.item_id)
+    {
+        existing.alternate_copies.push(copy);
+    }
+}
+
+/// Resolve all identity aliases before merging, including items that bridge two groups
+/// (e.g. IMDb-only and TMDB-only copies). Preserve every playable physical copy.
+pub fn deduplicate_continue_watching(items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut parents: Vec<usize> = (0..items.len()).collect();
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
+    }
+    let mut aliases = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        for key in keys(item) {
+            if let Some(&j) = aliases.get(&key) {
+                let a = root(&mut parents, i);
+                let b = root(&mut parents, j);
+                parents[a.max(b)] = a.min(b);
+            } else {
+                aliases.insert(key, i);
+            }
+        }
+    }
+    let mut result: Vec<MediaItem> = Vec::new();
+    let mut groups = HashMap::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let group = root(&mut parents, i);
+        if let Some(&idx) = groups.get(&group) {
+            let existing = &mut result[idx];
+            add_copy(
+                existing,
+                ServerCopyRef {
+                    library_title: item.library_title,
+                    server_id: item.server_id,
+                    server_name: item.server_name,
+                    item_id: item.id,
+                    resolution: item.badges.resolution,
+                },
+            );
+            for copy in item.alternate_copies {
+                add_copy(existing, copy);
+            }
+        } else {
+            groups.insert(group, result.len());
+            result.push(item);
+        }
+    }
+    result
+}
+
+/// Shared recommendations are merged across servers/libraries. Library-specific
+/// recent rows preserve their own copies so each library can be shown independently.
+pub fn merge_discover_hubs(mut hubs: Vec<Hub>) -> Vec<Hub> {
+    fn is_continue(h: &Hub) -> bool {
+        if h.hub_key.starts_with("recent_library:") {
+            return false;
+        }
+        let key = format!("{} {} {}", h.id, h.hub_key, h.title).to_lowercase();
+        key.contains("continue") || key.contains("ondeck") || key.contains("on deck")
+    }
+    hubs.sort_by_key(|h| !is_continue(h));
+    let unique = deduplicate_continue_watching(
+        hubs.iter()
+            .filter(|h| !h.hub_key.starts_with("recent_library:"))
+            .flat_map(|h| h.items.clone())
+            .collect(),
+    );
+    let mut copies = HashMap::new();
+    for (i, item) in unique.iter().enumerate() {
+        copies.insert((item.server_id.clone(), item.id.clone()), i);
+        for c in &item.alternate_copies {
+            copies.insert((c.server_id.clone(), c.item_id.clone()), i);
+        }
+    }
+    let mut claimed = HashSet::new();
+    let mut rows: Vec<Hub> = Vec::new();
+    for mut hub in hubs {
+        if hub.hub_key.starts_with("recent_library:") {
+            hub.items = deduplicate_continue_watching(hub.items);
+            rows.push(hub);
+            continue;
+        }
+        let continuation = is_continue(&hub);
+        let raw = format!("{} {}", hub.id, hub.hub_key).to_lowercase();
+        let media = hub.items.first().map(|i| i.media_type);
+        let (key, title) = if continuation {
+            (
+                "continue_watching".to_string(),
+                "Continue Watching".to_string(),
+            )
+        } else if raw.contains("recentlyadded")
+            || raw.contains("recently_added")
+            || raw.contains("recently-added")
+        {
+            match media {
+                Some(MediaType::Movie) => ("recent_movies".into(), "Recently Added Movies".into()),
+                Some(MediaType::Show | MediaType::Season | MediaType::Episode) => {
+                    ("recent_shows".into(), "Recently Added TV".into())
+                }
+                _ => (format!("recent_{media:?}"), hub.title.clone()),
+            }
+        } else {
+            (
+                format!("{}:{media:?}", normalized(&hub.title)),
+                hub.title.clone(),
+            )
+        };
+        let items: Vec<_> = hub
+            .items
+            .into_iter()
+            .filter_map(|item| {
+                let i = *copies.get(&(item.server_id, item.id))?;
+                if claimed.insert(i) {
+                    Some(unique[i].clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if let Some(row) = rows.iter_mut().find(|h| h.id == key) {
+            row.items.extend(items);
+        } else {
+            rows.push(Hub {
+                id: key.clone(),
+                title,
+                hub_key: key,
+                server_id: None,
+                items,
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clients::plex::parse_plex_item;
+    use crate::models::{ServerConnection, ServerType};
+    use serde_json::json;
+
+    fn item(server: &str, id: &str, title: &str, media_type: &str) -> MediaItem {
+        let server = ServerConnection {
+            id: server.into(),
+            name: server.into(),
+            server_type: ServerType::Plex,
+            base_url: "http://localhost".into(),
+            alternate_urls: vec![],
+            access_token: "".into(),
+            user_id: None,
+            machine_id: "".into(),
+            is_owned: true,
+            is_online: true,
+            profile_id: "default".into(),
+        };
+        parse_plex_item(
+            &server,
+            &json!({"ratingKey":id,"title":title,"year":2026,"type":media_type}),
+        )
+    }
+    fn hub(id: &str, title: &str, items: Vec<MediaItem>) -> Hub {
+        Hub {
+            id: id.into(),
+            title: title.into(),
+            hub_key: id.into(),
+            server_id: None,
+            items,
+        }
+    }
+
+    #[test]
+    fn merges_four_library_curations_and_keeps_all_copies() {
+        let first = item("plex", "1", "A Christmas Film", "movie");
+        let rows = merge_discover_hubs(vec![
+            hub(
+                "movie.curated.1.1",
+                "Santa’s Nice List",
+                vec![first.clone()],
+            ),
+            hub(
+                "movie.curated.2.1",
+                "Santa’s Nice List",
+                vec![item("plex", "2", "A Christmas Film", "movie")],
+            ),
+            hub(
+                "movie.curated.6.1",
+                "Santa’s Nice List",
+                vec![item("plex", "3", "Another Christmas Film", "movie")],
+            ),
+            hub(
+                "movie.curated.5.1",
+                "Santa’s Nice List",
+                vec![item("other", "1", "A Christmas Film", "movie"), first],
+            ),
+        ]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].items.len(), 2);
+        assert_eq!(rows[0].items[0].alternate_copies.len(), 2);
+    }
+
+    #[test]
+    fn continue_watching_wins_across_rows_and_still_offers_other_copies() {
+        let rows = merge_discover_hubs(vec![
+            hub(
+                "recent",
+                "Recently Added Movies",
+                vec![item("plex", "1", "Film", "movie")],
+            ),
+            hub(
+                "home.ondeck",
+                "On Deck",
+                vec![item("plex", "2", "Film", "movie")],
+            ),
+            hub(
+                "home.continue",
+                "Continue Watching",
+                vec![item("plex", "2", "Film", "movie")],
+            ),
+        ]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Continue Watching");
+        assert_eq!(rows[0].items[0].alternate_copies.len(), 1);
+    }
+
+    #[test]
+    fn library_recent_rows_keep_their_own_copies_and_can_be_configured_independently() {
+        let rows = merge_discover_hubs(vec![
+            hub(
+                "home.continue",
+                "Continue Watching",
+                vec![item("plex", "1", "Film", "movie")],
+            ),
+            hub(
+                "recent_library:plex:movies",
+                "Recently Added · Movies",
+                vec![
+                    item("plex", "1", "Film", "movie"),
+                    item("plex", "1", "Film", "movie"),
+                ],
+            ),
+            hub(
+                "recent_library:plex:4k",
+                "Recently Added · Movies 4K",
+                vec![item("plex", "2", "Film", "movie")],
+            ),
+            hub(
+                "recent_library:plex:photos",
+                "Recently Added · Photos",
+                vec![],
+            ),
+        ]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].items.len(), 1);
+        assert_eq!(rows[1].items[0].id, "1");
+        assert_eq!(rows[2].items[0].id, "2");
+        assert_ne!(rows[1].id, rows[2].id);
+        assert!(rows[3].items.is_empty());
+    }
+
+    #[test]
+    fn aliases_bridge_translated_titles_and_partial_external_ids() {
+        let mut a = item("a", "1", "Translated title", "movie");
+        a.external_ids.imdb = Some("tt1".into());
+        let mut b = item("b", "1", "Original title", "movie");
+        b.external_ids.tmdb = Some("1".into());
+        let mut bridge = b.clone();
+        bridge.id = "2".into();
+        bridge.external_ids.imdb = Some("tt1".into());
+        let merged = deduplicate_continue_watching(vec![a, b, bridge]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].alternate_copies.len(), 2);
+    }
+
+    #[test]
+    fn unrelated_episodes_remakes_and_different_media_types_are_distinct() {
+        let mut a = item("a", "1", "Pilot", "episode");
+        a.grandparent_title = Some("Series A".into());
+        let mut b = item("a", "2", "Pilot", "episode");
+        b.grandparent_title = Some("Series B".into());
+        let movie = item("a", "3", "Pilot", "movie");
+        let mut remake = movie.clone();
+        remake.id = "4".into();
+        remake.year = Some(1999);
+        assert_eq!(
+            deduplicate_continue_watching(vec![a, b, movie, remake]).len(),
+            4
+        );
+    }
+}

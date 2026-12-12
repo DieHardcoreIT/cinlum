@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Synchronize Cinlum's version mirrors and stamp immutable release builds.
+
+VERSION is the only hand-edited version. Run set X.Y.Z to update all mirrors.
+A release stamp changes the build workspace only; it is never committed.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+SHA = re.compile(r"[0-9a-f]{40}")
+WORKSPACE_PACKAGES = {"cinlum-core", "cinlum-desktop", "uniffi-bindgen"}
+
+
+def base_version(root: Path = ROOT) -> str:
+    version = (root / "VERSION").read_text().strip()
+    match = SEMVER.fullmatch(version)
+    if not match or any(int(part) > 65535 for part in match.groups()):
+        raise ValueError("VERSION must be X.Y.Z, without leading zeros; each part <= 65535")
+    return version
+
+
+def replace_exact(path: Path, pattern: str, replacement: str, count: int | None = None) -> None:
+    text = path.read_text()
+    result, matches = re.subn(pattern, lambda _: replacement, text, flags=re.MULTILINE)
+    if matches == 0 or (count is not None and matches != count):
+        raise ValueError(f"{path}: expected {count or 'at least one'} version markers, found {matches}")
+    path.write_text(result)
+
+
+def sync(version: str, build: int = 1, base: str | None = None, root: Path = ROOT) -> None:
+    base = base or version
+    replace_exact(
+        root / "Cargo.toml",
+        r'(?<=\[workspace\.package\]\n)version = "[^"]+"',
+        f'version = "{version}"', 1,
+    )
+    lock_path = root / "Cargo.lock"
+    lock = lock_path.read_text()
+    for package in sorted(WORKSPACE_PACKAGES):
+        pattern = rf'(\[\[package\]\]\nname = "{re.escape(package)}"\nversion = ")[^"]+(")'
+        lock, matches = re.subn(pattern, lambda m: m[1] + version + m[2], lock)
+        if matches != 1:
+            raise ValueError(f"Cargo.lock must contain exactly one {package} package")
+    lock_path.write_text(lock)
+    replace_exact(
+        root / "apps/apple/project.yml",
+        r'        MARKETING_VERSION: "[^"]+"',
+        f'        MARKETING_VERSION: "{base}"', 2,
+    )
+    replace_exact(
+        root / "apps/apple/project.yml",
+        r'        CURRENT_PROJECT_VERSION: "[^"]+"',
+        f'        CURRENT_PROJECT_VERSION: "{build}"', 2,
+    )
+    replace_exact(
+        root / "apps/android/app/build.gradle.kts",
+        r"        versionCode = \d+", f"        versionCode = {build}", 1,
+    )
+    replace_exact(
+        root / "apps/android/app/build.gradle.kts",
+        r'        versionName = "[^"]+"', f'        versionName = "{version}"', 1,
+    )
+    replace_exact(
+        root / "scripts/build-desktop.sh",
+        r"    <key>CFBundleShortVersionString</key>\n    <string>[^<]+</string>",
+        f"    <key>CFBundleShortVersionString</key>\n    <string>{base}</string>", 1,
+    )
+    replace_exact(
+        root / "scripts/build-desktop.sh",
+        r"    <key>CFBundleVersion</key>\n    <string>[^<]+</string>",
+        f"    <key>CFBundleVersion</key>\n    <string>{build}</string>", 1,
+    )
+
+
+def check(root: Path = ROOT) -> None:
+    base = base_version(root)
+    stamp_path = root / "release-version.json"
+    stamp = json.loads(stamp_path.read_text()) if stamp_path.exists() else None
+    version = stamp["version"] if stamp else base
+    build = stamp["build"] if stamp else 1
+    if stamp and stamp["base_version"] != base:
+        raise ValueError("Release stamp base differs from VERSION")
+    cargo = tomllib.loads((root / "Cargo.toml").read_text())
+    if cargo["workspace"]["package"]["version"] != version:
+        raise ValueError("Cargo.toml version differs from VERSION/stamp")
+    lock = tomllib.loads((root / "Cargo.lock").read_text())
+    for name in WORKSPACE_PACKAGES:
+        versions = [p["version"] for p in lock["package"] if p["name"] == name]
+        if versions != [version]:
+            raise ValueError(f"Cargo.lock {name} differs from VERSION/stamp")
+    xcode = (root / "apps/apple/project.yml").read_text()
+    if re.findall(r'MARKETING_VERSION: "([^"]+)"', xcode) != [base, base]:
+        raise ValueError("Apple marketing versions differ from VERSION")
+    if re.findall(r'CURRENT_PROJECT_VERSION: "([^"]+)"', xcode) != [str(build), str(build)]:
+        raise ValueError("Apple build numbers differ from expected build")
+    gradle = (root / "apps/android/app/build.gradle.kts").read_text()
+    if re.findall(r'versionName = "([^"]+)"', gradle) != [version]:
+        raise ValueError("Android version differs from VERSION/stamp")
+    if re.findall(r'versionCode = (\d+)', gradle) != [str(build)]:
+        raise ValueError("Android versionCode differs from expected build")
+    desktop = (root / "scripts/build-desktop.sh").read_text()
+    for key, expected in (("CFBundleShortVersionString", base), ("CFBundleVersion", str(build))):
+        actual = re.findall(rf"<key>{key}</key>\s*<string>([^<]+)</string>", desktop)
+        if actual != [expected]:
+            raise ValueError(f"macOS {key} differs from VERSION/stamp")
+    print(f"Version mirrors agree: {version} (build {build})")
+
+
+def describe(channel: str, build: int, sha: str, date: str | None = None, root: Path = ROOT) -> dict:
+    if channel not in {"stable", "nightly"}:
+        raise ValueError("channel must be stable or nightly")
+    if not 1 <= build <= 2_100_000_000:
+        raise ValueError("build must fit Android's positive versionCode range")
+    if not SHA.fullmatch(sha):
+        raise ValueError("sha must be a full lowercase Git commit SHA")
+    date = date or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+    if not re.fullmatch(r"20\d{6}", date):
+        raise ValueError("date must be YYYYMMDD")
+    dt.datetime.strptime(date, "%Y%m%d")
+    base = base_version(root)
+    version = base if channel == "stable" else f"{base}-nightly.{date}.{build}"
+    return {
+        "name": "Cinlum", "version": version, "base_version": base,
+        "build": build, "channel": channel, "commit": sha,
+        "date": date, "tag": f"v{version}", "website": "https://cinlum.com",
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check")
+    setter = commands.add_parser("set")
+    setter.add_argument("version")
+    for command in ("describe", "stamp"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--channel", choices=("stable", "nightly"), required=True)
+        sub.add_argument("--build", type=int, required=True)
+        sub.add_argument("--sha", required=True)
+        sub.add_argument("--date")
+        sub.add_argument("--github-output", action="store_true")
+    args = parser.parse_args()
+    if args.command == "check":
+        check()
+    elif args.command == "set":
+        match = SEMVER.fullmatch(args.version)
+        if not match or any(int(part) > 65535 for part in match.groups()):
+            raise ValueError("Version must be numeric X.Y.Z, without leading zeros")
+        (ROOT / "VERSION").write_text(args.version + "\n")
+        (ROOT / "release-version.json").unlink(missing_ok=True)
+        sync(args.version)
+        check()
+    else:
+        metadata = describe(args.channel, args.build, args.sha, args.date)
+        if args.command == "stamp":
+            sync(metadata["version"], args.build, metadata["base_version"])
+            (ROOT / "release-version.json").write_text(json.dumps(metadata, indent=2) + "\n")
+            check()
+        if args.github_output:
+            output = os.environ.get("GITHUB_OUTPUT")
+            if not output:
+                raise ValueError("GITHUB_OUTPUT is required")
+            with open(output, "a", encoding="utf-8") as handle:
+                for key, value in metadata.items():
+                    handle.write(f"{key}={value}\n")
+        else:
+            print(json.dumps(metadata, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError) as error:
+        sys.exit(f"Version error: {error}")
+

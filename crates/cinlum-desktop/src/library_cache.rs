@@ -1,0 +1,298 @@
+//! Bounded, shared title metadata and reading positions for instant library revisits.
+use cinlum_core::{MediaItem, services::library_cache::LibraryCacheScope};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub items: Arc<Vec<MediaItem>>,
+    pub total_count: Option<i32>,
+    pub saved_at: i64,
+    pub bytes: usize,
+}
+
+impl Snapshot {
+    /// Letter views share one complete source instead of fetching and caching
+    /// a separate server snapshot for every selection.
+    pub fn items_for_letter(&self, letter: Option<&str>) -> LibraryItems {
+        let requested = letter.and_then(|letter| {
+            letter
+                .chars()
+                .next()
+                .filter(|_| letter.chars().count() == 1)
+        });
+        let indices = letter.map(|_| {
+            Arc::new(
+                self.items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        (Some(title_initial(&item.title, item.sort_title.as_deref())) == requested)
+                            .then_some(index)
+                    })
+                    .collect(),
+            )
+        });
+        LibraryItems {
+            source: self.items.clone(),
+            indices,
+        }
+    }
+
+    pub fn same_order(&self, items: &[MediaItem]) -> bool {
+        self.items.len() == items.len()
+            && self
+                .items
+                .iter()
+                .zip(items)
+                .all(|(a, b)| a.server_id == b.server_id && a.id == b.id)
+    }
+}
+
+/// A zero-copy view of complete metadata. Letter clicks allocate only indices,
+/// keeping thousands of title/artwork strings off the UI allocation/drop path.
+#[derive(Clone, Debug, Default)]
+pub struct LibraryItems {
+    source: Arc<Vec<MediaItem>>,
+    indices: Option<Arc<Vec<usize>>>,
+}
+impl LibraryItems {
+    pub fn len(&self) -> usize {
+        self.indices
+            .as_ref()
+            .map_or(self.source.len(), |indices| indices.len())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn get(&self, index: usize) -> Option<&MediaItem> {
+        let index = match &self.indices {
+            Some(indices) => *indices.get(index)?,
+            None => index,
+        };
+        self.source.get(index)
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &MediaItem> + ExactSizeIterator {
+        (0..self.len()).map(|index| &self[index])
+    }
+    #[cfg(any(test, feature = "debug-bridge"))]
+    pub fn source(&self) -> &Arc<Vec<MediaItem>> {
+        &self.source
+    }
+    pub fn identity(&self) -> usize {
+        self.indices.as_ref().map_or_else(
+            || Arc::as_ptr(&self.source) as usize,
+            |indices| Arc::as_ptr(indices) as usize,
+        )
+    }
+}
+impl std::ops::Index<usize> for LibraryItems {
+    type Output = MediaItem;
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("library index in range")
+    }
+}
+
+fn title_initial(title: &str, sort_title: Option<&str>) -> char {
+    let title = sort_title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(title);
+    match title
+        .trim_start()
+        .chars()
+        .next()
+        .map(|ch| ch.to_ascii_uppercase())
+    {
+        Some(ch) if ch.is_ascii_alphabetic() => ch,
+        _ => '#',
+    }
+}
+
+pub fn title_letter(title: &str, sort_title: Option<&str>) -> String {
+    title_initial(title, sort_title).to_string()
+}
+
+#[derive(Clone, Default)]
+pub struct Position {
+    pub first_item: Option<(String, String)>,
+    pub within_row: f32,
+}
+
+struct Entry {
+    scope: LibraryCacheScope,
+    snapshot: Snapshot,
+    position: Position,
+    used: u64,
+}
+#[derive(Default)]
+pub struct LibraryCache {
+    entries: HashMap<String, Entry>,
+    clock: u64,
+}
+impl LibraryCache {
+    pub fn get(&mut self, scope: &LibraryCacheScope) -> Option<Snapshot> {
+        self.clock += 1;
+        let entry = self.entries.get_mut(&scope.key)?;
+        entry.used = self.clock;
+        Some(entry.snapshot.clone())
+    }
+    pub fn insert(&mut self, scope: &LibraryCacheScope, snapshot: Snapshot) {
+        let position = self.position(scope);
+        self.clock += 1;
+        self.entries.insert(
+            scope.key.clone(),
+            Entry {
+                scope: scope.clone(),
+                snapshot,
+                position,
+                used: self.clock,
+            },
+        );
+        while self.entries.len() > 3
+            || self
+                .entries
+                .values()
+                .map(|e| e.snapshot.bytes)
+                .sum::<usize>()
+                > 256 * 1024 * 1024
+        {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(key, _)| key.clone())
+                .unwrap();
+            self.entries.remove(&oldest);
+        }
+    }
+    pub fn position(&self, scope: &LibraryCacheScope) -> Position {
+        self.entries
+            .get(&scope.key)
+            .map(|e| e.position.clone())
+            .unwrap_or_default()
+    }
+    pub fn remember(&mut self, scope: &LibraryCacheScope, position: Position) {
+        if let Some(entry) = self.entries.get_mut(&scope.key) {
+            entry.position = position;
+        }
+    }
+    pub fn expire_server(&mut self, server: &str) {
+        for entry in self
+            .entries
+            .values_mut()
+            .filter(|e| e.scope.server_id == server)
+        {
+            entry.snapshot.saved_at = 0;
+        }
+    }
+    pub fn saved_at(&self, scope: &LibraryCacheScope) -> Option<i64> {
+        self.entries.get(&scope.key).map(|e| e.snapshot.saved_at)
+    }
+}
+
+pub enum LoadEvent {
+    Cached(Snapshot),
+    Fresh(Snapshot),
+    Failed(String),
+    Finished,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scope(key: &str) -> LibraryCacheScope {
+        LibraryCacheScope {
+            key: key.into(),
+            profile_id: "p".into(),
+            server_id: "s".into(),
+        }
+    }
+    fn snapshot(ids: &[&str]) -> Snapshot {
+        Snapshot {items:Arc::new(ids.iter().map(|id|serde_json::from_value(serde_json::json!({
+            "id":id,"title":id,"server_id":"s","server_name":"s","server_type":"Plex","media_type":"Movie",
+            "duration_ms":0,"view_offset_ms":0,"is_watched":false,"is_favorite":false,"genres":[],"alternate_copies":[],
+            "badges":{"is_hdr":false,"is_dolby_vision":false,"is_atmos":false},"external_ids":{}
+        })).unwrap()).collect()),total_count:Some(ids.len() as i32),saved_at:100,bytes:1024}
+    }
+
+    #[test]
+    fn letter_views_reuse_complete_source_and_preserve_order_and_nonletter_titles() {
+        let source = snapshot(&["Alpha", "Beta", "Aardvark", "3 films", "", "Zoo"]);
+        assert!(Arc::ptr_eq(
+            source.items_for_letter(None).source(),
+            &source.items
+        ));
+        let a = source.items_for_letter(Some("A"));
+        assert!(
+            std::ptr::eq(&a[0], &source.items[0]),
+            "letter views must not clone metadata"
+        );
+        assert_eq!(
+            a.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["Alpha", "Aardvark"]
+        );
+        assert_eq!(source.items_for_letter(Some("#")).len(), 2);
+        assert!(source.items_for_letter(Some("X")).is_empty());
+        assert_eq!(source.items.len(), 6);
+        assert_eq!(source.items_for_letter(None).len(), 6);
+        let mut sorted = source.items.as_ref().clone();
+        sorted[1].sort_title = Some("A beta title".into());
+        let sorted = Snapshot {
+            items: Arc::new(sorted),
+            ..source
+        };
+        assert_eq!(sorted.items_for_letter(Some("A")).len(), 3);
+    }
+
+    #[test]
+    fn instant_revisit_shares_items_and_preserves_position_across_cache_refreshes() {
+        let mut cache = LibraryCache::default();
+        let scope = scope("movies");
+        let original = snapshot(&["a", "b"]);
+        cache.insert(&scope, original.clone());
+        cache.remember(
+            &scope,
+            Position {
+                first_item: Some(("s".into(), "b".into())),
+                within_row: 20.0,
+            },
+        );
+        let cached = cache.get(&scope).unwrap();
+        assert!(Arc::ptr_eq(&cached.items, &original.items));
+        cache.insert(&scope, snapshot(&["new", "a", "b"]));
+        assert_eq!(
+            cache.position(&scope).first_item,
+            Some(("s".into(), "b".into()))
+        );
+        assert_eq!(cache.position(&scope).within_row, 20.0);
+        assert_eq!(
+            original.items.len(),
+            2,
+            "a refresh cannot mutate an already displayed list"
+        );
+    }
+    #[test]
+    fn changed_count_or_order_requires_confirmation_but_metadata_only_updates_do_not() {
+        let original = snapshot(&["a", "b"]);
+        assert!(snapshot(&["a", "b"]).same_order(&original.items));
+        assert!(!snapshot(&["b", "a"]).same_order(&original.items));
+        assert!(!snapshot(&["a", "b", "c"]).same_order(&original.items));
+        assert!(!snapshot(&["a"]).same_order(&original.items));
+    }
+    #[test]
+    fn memory_cache_is_bounded_lru_and_watched_changes_expire_server_entries() {
+        let mut cache = LibraryCache::default();
+        for id in ["a", "b", "c"] {
+            cache.insert(&scope(id), snapshot(&[id]));
+        }
+        cache.get(&scope("a"));
+        cache.insert(&scope("d"), snapshot(&["d"]));
+        assert!(cache.get(&scope("b")).is_none());
+        assert!(cache.get(&scope("a")).is_some());
+        cache.expire_server("s");
+        assert_eq!(cache.saved_at(&scope("a")), Some(0));
+        let mut oversized = snapshot(&["big"]);
+        oversized.bytes = 257 * 1024 * 1024;
+        cache.insert(&scope("big"), oversized);
+        assert!(cache.get(&scope("big")).is_none());
+    }
+}

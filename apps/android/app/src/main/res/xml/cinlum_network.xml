@@ -1,0 +1,5 @@
+<network-security-config>
+    <!-- Android cannot enumerate user-provided LAN addresses at build time.
+         HTTPS connections still use the platform's default trust anchors. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

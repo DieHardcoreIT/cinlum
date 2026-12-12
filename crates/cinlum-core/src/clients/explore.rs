@@ -1,0 +1,819 @@
+use crate::clients::plex::urlencoding;
+use crate::error::Result;
+use crate::models::*;
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+pub struct ExploreClient {
+    http: Client,
+}
+
+impl ExploreClient {
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("reqwest client");
+        Self { http }
+    }
+
+    pub async fn get_explore_rows(
+        &self,
+        settings: &AppSettings,
+        plex_token: Option<&str>,
+    ) -> Result<Vec<CatalogRow>> {
+        let plex = async {
+            let Some(token) = plex_token else {
+                return vec![];
+            };
+            let (watchlist, trending) = tokio::join!(
+                self.plex_discover_watchlist(token),
+                self.plex_discover_trending(token)
+            );
+            [
+                ("plex-watchlist", "Plex Watchlist", watchlist),
+                ("plex-trending", "Trending on Plex Discover", trending),
+            ]
+            .into_iter()
+            .filter_map(|(id, title, result)| {
+                result
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|items| CatalogRow {
+                        id: id.into(),
+                        title: title.into(),
+                        source: CatalogSource::PlexDiscover,
+                        items,
+                    })
+            })
+            .collect::<Vec<_>>()
+        };
+        let seerr = async {
+            if let (Some(url), Some(key)) = (&settings.seerr_url, &settings.seerr_api_key)
+                && !url.is_empty()
+                && !key.is_empty()
+            {
+                return self.seerr_trending(url, key).await.unwrap_or_default();
+            }
+            vec![]
+        };
+        let trakt = async {
+            if let Some(token) = settings.trakt_token.as_deref().filter(|t| !t.is_empty()) {
+                self.trakt_trending(token).await.unwrap_or_default()
+            } else {
+                vec![]
+            }
+        };
+        let anilist = async {
+            if let Some(token) = settings.anilist_token.as_deref().filter(|t| !t.is_empty()) {
+                self.anilist_trending(token).await.unwrap_or_default()
+            } else {
+                vec![]
+            }
+        };
+        let (mut rows, seerr, trakt, anilist) = tokio::join!(plex, seerr, trakt, anilist);
+        for (id, title, source, items) in [
+            (
+                "seerr-trending",
+                "Trending on Seerr",
+                CatalogSource::Seerr,
+                seerr,
+            ),
+            (
+                "trakt-trending",
+                "Trending on Trakt",
+                CatalogSource::Trakt,
+                trakt,
+            ),
+            (
+                "anilist-trending",
+                "Trending on AniList",
+                CatalogSource::AniList,
+                anilist,
+            ),
+        ] {
+            if !items.is_empty() {
+                rows.push(CatalogRow {
+                    id: id.into(),
+                    title: title.into(),
+                    source,
+                    items,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn plex_discover_watchlist(&self, token: &str) -> Result<Vec<CatalogItem>> {
+        self.plex_catalog_feed(token,"https://discover.provider.plex.tv/library/sections/watchlist/all?X-Plex-Container-Size=100",true).await
+    }
+
+    async fn plex_discover_trending(&self, token: &str) -> Result<Vec<CatalogItem>> {
+        self.plex_catalog_feed(
+            token,
+            "https://discover.provider.plex.tv/hubs/sections/home/trending?count=25",
+            false,
+        )
+        .await
+    }
+
+    async fn plex_catalog_feed(
+        &self,
+        token: &str,
+        url: &str,
+        watchlist: bool,
+    ) -> Result<Vec<CatalogItem>> {
+        let response: Value = self
+            .http
+            .get(url)
+            .header("Accept", "application/json")
+            .header("X-Plex-Token", token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response["MediaContainer"]["Metadata"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| parse_plex_catalog(m, token, watchlist))
+            .collect())
+    }
+
+    pub async fn seerr_trending(&self, base_url: &str, api_key: &str) -> Result<Vec<CatalogItem>> {
+        let url = format!(
+            "{}/api/v1/discover/trending",
+            base_url.trim_end_matches('/')
+        );
+        let resp: Value = self
+            .http
+            .get(&url)
+            .header("X-Api-Key", api_key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(parse_seerr_results(&resp))
+    }
+
+    pub async fn seerr_search(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        query: &str,
+    ) -> Result<Vec<CatalogItem>> {
+        let url = format!(
+            "{}/api/v1/search?query={}",
+            base_url.trim_end_matches('/'),
+            urlencoding(query)
+        );
+        let resp: Value = self
+            .http
+            .get(&url)
+            .header("X-Api-Key", api_key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(parse_seerr_results(&resp))
+    }
+
+    pub async fn seerr_request(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        payload: &SeerrRequestPayload,
+    ) -> Result<()> {
+        let url = format!("{}/api/v1/request", base_url.trim_end_matches('/'));
+        let media_type = if payload.media_type == MediaType::Show {
+            "tv"
+        } else {
+            "movie"
+        };
+        let mut body = json!({
+            "mediaType": media_type,
+            "mediaId": payload.tmdb_id,
+            "is4k": payload.is_4k,
+        });
+        if media_type == "tv" && !payload.seasons.is_empty() {
+            body["seasons"] = json!(payload.seasons);
+        }
+        if let Some(s) = payload.server_id {
+            body["serverId"] = json!(s);
+        }
+        if let Some(p) = payload.profile_id {
+            body["profileId"] = json!(p);
+        }
+        if let Some(r) = &payload.root_folder {
+            body["rootFolder"] = json!(r);
+        }
+        self.http
+            .post(&url)
+            .header("X-Api-Key", api_key)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn trakt_trending(&self, token: &str) -> Result<Vec<CatalogItem>> {
+        let resp: Value = self
+            .http
+            .get("https://api.trakt.tv/movies/trending?extended=full&limit=20")
+            .header("Authorization", format!("Bearer {}", token))
+            .header("trakt-api-version", "2")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(resp
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|entry| {
+                        let m = &entry["movie"];
+                        CatalogItem {
+                            id: m["ids"]["trakt"].as_i64().unwrap_or(0).to_string(),
+                            source: CatalogSource::Trakt,
+                            media_type: MediaType::Movie,
+                            title: m["title"].as_str().unwrap_or("").to_string(),
+                            year: m["year"].as_i64().map(|n| n as i32),
+                            summary: m["overview"].as_str().map(|s| s.to_string()),
+                            poster_url: None,
+                            backdrop_url: None,
+                            rating: m["rating"].as_f64(),
+                            external_ids: ExternalIds {
+                                tmdb: m["ids"]["tmdb"].as_i64().map(|n| n.to_string()),
+                                tvdb: m["ids"]["tvdb"].as_i64().map(|n| n.to_string()),
+                                imdb: m["ids"]["imdb"].as_str().map(|s| s.to_string()),
+                                plex_guid: None,
+                            },
+                            in_watchlist: false,
+                            seerr_status: None,
+                            matched_local_items: vec![],
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn anilist_trending(&self, token: &str) -> Result<Vec<CatalogItem>> {
+        let query = r#"
+        query {
+          Page(page: 1, perPage: 20) {
+            media(sort: TRENDING_DESC, type: ANIME) {
+              id
+              title { romaji english }
+              seasonYear
+              description
+              averageScore
+              coverImage { large }
+              bannerImage
+            }
+          }
+        }"#;
+        let resp: Value = self
+            .http
+            .post("https://graphql.anilist.co")
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&json!({ "query": query }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(resp["data"]["Page"]["media"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| CatalogItem {
+                        id: m["id"].as_i64().unwrap_or(0).to_string(),
+                        source: CatalogSource::AniList,
+                        media_type: MediaType::Show,
+                        title: m["title"]["english"]
+                            .as_str()
+                            .or_else(|| m["title"]["romaji"].as_str())
+                            .unwrap_or("Anime")
+                            .to_string(),
+                        year: m["seasonYear"].as_i64().map(|n| n as i32),
+                        summary: m["description"].as_str().map(|s| s.to_string()),
+                        poster_url: m["coverImage"]["large"].as_str().map(|s| s.to_string()),
+                        backdrop_url: m["bannerImage"].as_str().map(|s| s.to_string()),
+                        rating: m["averageScore"].as_f64().map(|s| s / 10.0),
+                        external_ids: ExternalIds {
+                            tmdb: None,
+                            tvdb: None,
+                            imdb: None,
+                            plex_guid: None,
+                        },
+                        in_watchlist: false,
+                        seerr_status: None,
+                        matched_local_items: vec![],
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn fetch_mdblist_scores(
+        &self,
+        api_key: &str,
+        imdb_id: &str,
+    ) -> Result<Vec<TrackerScore>> {
+        let url = format!(
+            "https://mdblist.com/api/?apikey={}&i={}",
+            urlencoding(api_key),
+            urlencoding(imdb_id)
+        );
+        let resp: Value = self
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let mut scores = Vec::new();
+        if let Some(ratings) = resp["ratings"].as_array() {
+            for r in ratings {
+                let source = r["source"].as_str().unwrap_or("").to_string();
+                let value = match &r["value"] {
+                    Value::Number(n) => n.to_string(),
+                    Value::String(s) => s.clone(),
+                    _ => continue,
+                };
+                scores.push(TrackerScore {
+                    source,
+                    value,
+                    normalized_percent: r["score"].as_i64().map(|n| n as i32),
+                    url: r["url"].as_str().map(|s| s.to_string()),
+                });
+            }
+        }
+        Ok(scores)
+    }
+
+    pub async fn toggle_plex_watchlist(
+        &self,
+        plex_token: &str,
+        rating_key: &str,
+        add: bool,
+    ) -> Result<()> {
+        let action = if add {
+            "addToWatchlist"
+        } else {
+            "removeFromWatchlist"
+        };
+        let url = format!(
+            "https://discover.provider.plex.tv/actions/{}?ratingKey={}",
+            action,
+            urlencoding(rating_key)
+        );
+        self.http
+            .put(&url)
+            .header("X-Plex-Token", plex_token)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+}
+
+impl Default for ExploreClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn parse_seerr_results(resp: &Value) -> Vec<CatalogItem> {
+    resp["results"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|r| r["mediaType"] != "person" && r["media_type"] != "person")
+                .map(|r| {
+                    let is_tv = r["mediaType"].as_str().or(r["media_type"].as_str()) == Some("tv");
+                    let poster = r["posterPath"]
+                        .as_str()
+                        .map(|p| format!("https://image.tmdb.org/t/p/w500{}", p));
+                    let backdrop = r["backdropPath"]
+                        .as_str()
+                        .map(|p| format!("https://image.tmdb.org/t/p/w1280{}", p));
+                    let status = r["mediaInfo"]["status"].as_i64().map(|s| match s {
+                        5 => "Available".into(),
+                        4 => "Partially Available".into(),
+                        3 => "Processing".into(),
+                        2 => "Pending".into(),
+                        _ => "Unknown".into(),
+                    });
+                    CatalogItem {
+                        id: r["id"].as_i64().unwrap_or(0).to_string(),
+                        source: CatalogSource::Seerr,
+                        media_type: if is_tv {
+                            MediaType::Show
+                        } else {
+                            MediaType::Movie
+                        },
+                        title: r["title"]
+                            .as_str()
+                            .or_else(|| r["name"].as_str())
+                            .unwrap_or("Untitled")
+                            .to_string(),
+                        year: r["releaseDate"]
+                            .as_str()
+                            .or_else(|| r["firstAirDate"].as_str())
+                            .and_then(|d| d.get(0..4))
+                            .and_then(|y| y.parse().ok()),
+                        summary: r["overview"].as_str().map(|s| s.to_string()),
+                        poster_url: poster,
+                        backdrop_url: backdrop,
+                        rating: r["voteAverage"].as_f64(),
+                        external_ids: ExternalIds {
+                            tmdb: r["id"].as_i64().map(|n| n.to_string()),
+                            tvdb: None,
+                            imdb: None,
+                            plex_guid: None,
+                        },
+                        in_watchlist: false,
+                        seerr_status: status,
+                        matched_local_items: vec![],
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl ExploreClient {
+    pub async fn catalog_detail(
+        &self,
+        seed: &CatalogItem,
+        settings: &AppSettings,
+        token: Option<&str>,
+    ) -> Result<CatalogDetail> {
+        let mut detail = CatalogDetail {
+            metadata_error: None,
+            item: seed.clone(),
+            genres: vec![],
+            cast: vec![],
+            seasons: vec![],
+            recommendations: vec![],
+            local_items: vec![],
+        };
+        if seed.source == CatalogSource::PlexDiscover
+            && let Some(token) = token
+        {
+            let url = format!(
+                "https://metadata.provider.plex.tv/library/metadata/{}?includeGuids=1&includeRelated=1",
+                urlencoding(&seed.id)
+            );
+            let response: Value = self
+                .http
+                .get(url)
+                .header("Accept", "application/json")
+                .header("X-Plex-Token", token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if let Some(m) = response["MediaContainer"]["Metadata"]
+                .as_array()
+                .and_then(|a| a.first())
+            {
+                detail.item = parse_plex_catalog(m, token, seed.in_watchlist);
+                detail.genres = m["Genre"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g["tag"].as_str().map(str::to_string))
+                    .collect();
+                detail.cast = m["Role"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| PersonCredit {
+                        id: p["id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| p["id"].as_i64().map(|id| id.to_string()))
+                            .unwrap_or_default(),
+                        name: p["tag"].as_str().unwrap_or("").to_string(),
+                        role: p["role"].as_str().map(str::to_string),
+                        kind: "actor".into(),
+                        thumb_url: plex_catalog_image(p["thumb"].as_str(), token),
+                    })
+                    .collect();
+                detail.recommendations = m["Related"]["Hub"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|h| h["Metadata"].as_array().into_iter().flatten())
+                    .map(|m| parse_plex_catalog(m, token, false))
+                    .collect();
+            }
+        }
+        if let (Some(base), Some(key), Some(id)) = (
+            &settings.seerr_url,
+            &settings.seerr_api_key,
+            &detail.item.external_ids.tmdb,
+        ) && !base.is_empty()
+            && !key.is_empty()
+        {
+            let kind = if seed.media_type == MediaType::Show {
+                "tv"
+            } else {
+                "movie"
+            };
+            let value: Value = self
+                .http
+                .get(format!(
+                    "{}/api/v1/{kind}/{}",
+                    base.trim_end_matches('/'),
+                    urlencoding(id)
+                ))
+                .header("X-Api-Key", key)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let mut normalized = value.clone();
+            normalized["mediaType"] = json!(kind);
+            if let Some(mut item) = parse_seerr_results(&json!({"results":[normalized]})).pop() {
+                item.id = seed.id.clone();
+                item.source = seed.source;
+                item.in_watchlist = seed.in_watchlist;
+                if let Some(imdb) = value["externalIds"]["imdbId"].as_str() {
+                    item.external_ids.imdb = Some(imdb.into());
+                }
+                if let Some(tvdb) = value["externalIds"]["tvdbId"].as_i64() {
+                    item.external_ids.tvdb = Some(tvdb.to_string());
+                }
+                if seed.external_ids.plex_guid.is_some() {
+                    item.external_ids.plex_guid = seed.external_ids.plex_guid.clone();
+                }
+                detail.item = item;
+            }
+            detail.genres = value["genres"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|g| g["name"].as_str().map(str::to_string))
+                .collect();
+            detail.seasons = value["seasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["seasonNumber"].as_i64())
+                .filter(|n| *n > 0)
+                .map(|n| n as i32)
+                .collect();
+            detail.cast = value["credits"]["cast"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(seerr_person)
+                .collect();
+            let mut related = value["recommendations"].clone();
+            if let Some(rows) = related["results"].as_array_mut() {
+                for row in rows {
+                    row["mediaType"] = json!(kind);
+                }
+            }
+            detail.recommendations = parse_seerr_results(&related);
+        }
+        Ok(detail)
+    }
+
+    pub async fn person_detail(
+        &self,
+        person: &PersonCredit,
+        settings: &AppSettings,
+    ) -> Result<PersonDetail> {
+        let base = settings
+            .seerr_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| crate::error::CinlumError::NotFound {
+                message: "No person metadata service connected".into(),
+            })?;
+        let key = settings.seerr_api_key.as_deref().unwrap_or("");
+        let id = if let Some(id) = person.id.strip_prefix("tmdb:") {
+            id.to_string()
+        } else {
+            let response: Value = self
+                .http
+                .get(format!(
+                    "{}/api/v1/search?query={}",
+                    base.trim_end_matches('/'),
+                    urlencoding(&person.name)
+                ))
+                .header("X-Api-Key", key)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            response["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| {
+                    p["mediaType"] == "person"
+                        && p["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&person.name))
+                })
+                .and_then(|p| p["id"].as_i64())
+                .map(|id| id.to_string())
+                .ok_or_else(|| crate::error::CinlumError::NotFound {
+                    message: "Person metadata unavailable".into(),
+                })?
+        };
+        let value: Value = self
+            .http
+            .get(format!(
+                "{}/api/v1/person/{}",
+                base.trim_end_matches('/'),
+                urlencoding(&id)
+            ))
+            .header("X-Api-Key", key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut credit = person.clone();
+        if let Some(path) = value["profilePath"].as_str() {
+            credit.thumb_url = Some(format!("https://image.tmdb.org/t/p/w500{path}"));
+        }
+        let credits: Value = match self
+            .http
+            .get(format!(
+                "{}/api/v1/person/{}/combined_credits",
+                base.trim_end_matches('/'),
+                urlencoding(&id)
+            ))
+            .header("X-Api-Key", key)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                response.json().await.unwrap_or(Value::Null)
+            }
+            _ => Value::Null,
+        };
+        let mut rows = credits["cast"].as_array().cloned().unwrap_or_default();
+        for row in &mut rows {
+            row["mediaType"] = row["mediaType"]
+                .as_str()
+                .or(row["media_type"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "movie".into())
+                .into();
+        }
+        Ok(PersonDetail {
+            person: credit,
+            biography: value["biography"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            birthday: value["birthday"].as_str().map(str::to_string),
+            birthplace: value["placeOfBirth"].as_str().map(str::to_string),
+            movies: vec![],
+            shows: vec![],
+            known_for: parse_seerr_results(&json!({"results":rows})),
+        })
+    }
+}
+
+fn seerr_person(p: &Value) -> PersonCredit {
+    PersonCredit {
+        id: format!("tmdb:{}", p["id"].as_i64().unwrap_or(0)),
+        name: p["name"].as_str().unwrap_or("").into(),
+        role: p["character"].as_str().map(str::to_string),
+        kind: "actor".into(),
+        thumb_url: p["profilePath"]
+            .as_str()
+            .map(|s| format!("https://image.tmdb.org/t/p/w500{s}")),
+    }
+}
+
+pub(crate) fn plex_catalog_image(path: Option<&str>, token: &str) -> Option<String> {
+    let path = path?;
+    let mut url = reqwest::Url::parse(if path.starts_with("http") {
+        path
+    } else {
+        "https://metadata.provider.plex.tv"
+    })
+    .ok()?;
+    if !path.starts_with("http") {
+        url.set_path(path);
+    }
+    if matches!(
+        url.host_str(),
+        Some("metadata.provider.plex.tv" | "discover.provider.plex.tv")
+    ) {
+        url.query_pairs_mut().append_pair("X-Plex-Token", token);
+    }
+    Some(url.into())
+}
+
+fn parse_plex_catalog(m: &Value, token: &str, in_watchlist: bool) -> CatalogItem {
+    let mut ids = ExternalIds {
+        tmdb: None,
+        tvdb: None,
+        imdb: None,
+        plex_guid: m["guid"].as_str().map(str::to_string),
+    };
+    for guid in m["Guid"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["id"].as_str())
+    {
+        if let Some(id) = guid.strip_prefix("tmdb://") {
+            ids.tmdb = Some(id.into());
+        }
+        if let Some(id) = guid.strip_prefix("imdb://") {
+            ids.imdb = Some(id.into());
+        }
+        if let Some(id) = guid.strip_prefix("tvdb://") {
+            ids.tvdb = Some(id.into());
+        }
+    }
+    CatalogItem {
+        id: m["ratingKey"].as_str().unwrap_or("").into(),
+        source: CatalogSource::PlexDiscover,
+        media_type: if m["type"] == "show" {
+            MediaType::Show
+        } else {
+            MediaType::Movie
+        },
+        title: m["title"].as_str().unwrap_or("Untitled").into(),
+        year: m["year"].as_i64().map(|y| y as i32),
+        summary: m["summary"].as_str().map(str::to_string),
+        poster_url: plex_catalog_image(m["thumb"].as_str(), token),
+        backdrop_url: plex_catalog_image(m["art"].as_str(), token),
+        rating: m["audienceRating"].as_f64().or(m["rating"].as_f64()),
+        external_ids: ids,
+        in_watchlist,
+        seerr_status: None,
+        matched_local_items: vec![],
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    #[test]
+    fn watchlist_details_preserve_identity_and_private_image_auth() {
+        let item = parse_plex_catalog(
+            &json!({"ratingKey":"abc","type":"movie","title":"A Film","year":2000,
+            "thumb":"/library/metadata/abc/thumb","guid":"plex://movie/abc",
+            "Guid":[{"id":"tmdb://123"},{"id":"imdb://tt123"}]}),
+            "private-token",
+            true,
+        );
+        assert_eq!(item.external_ids.tmdb.as_deref(), Some("123"));
+        assert_eq!(item.external_ids.imdb.as_deref(), Some("tt123"));
+        assert!(item.in_watchlist);
+        assert!(
+            item.poster_url
+                .unwrap()
+                .contains("X-Plex-Token=private-token")
+        );
+        let external = plex_catalog_image(
+            Some("https://image.tmdb.org/t/p/w500/photo.jpg"),
+            "private-token",
+        )
+        .unwrap();
+        assert!(!external.contains("private-token"));
+    }
+
+    #[test]
+    fn catalog_search_does_not_turn_people_into_movies() {
+        let items = parse_seerr_results(&json!({"results":[
+            {"id":1,"mediaType":"person","name":"An Actor"},
+            {"id":2,"mediaType":"movie","title":"Movie","releaseDate":"2025-01-01"},
+            {"id":3,"media_type":"tv","name":"Series","firstAirDate":"2024-01-01"}
+        ]}));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].media_type, MediaType::Movie);
+        assert_eq!(items[1].media_type, MediaType::Show);
+    }
+}
