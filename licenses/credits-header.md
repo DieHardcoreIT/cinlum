@@ -8,15 +8,12 @@ included in [licenses](licenses/) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTIC
 ## Project origins
 
 Cinlum is maintained by [Dwayne1337](https://github.com/Dwayne1337) and contributors.
-It grew from a modified version of [Plezy by edde746 and contributors](https://github.com/edde746/plezy).
-The native Rust, SwiftUI, and Kotlin implementation and the Cinlum rebrand are
-substantial subsequent modifications. The Cinlum public-release preparation is
-dated **12 December 2026**. Original upstream contributions remain credited and
-covered by their applicable license; a new name does not remove those rights.
-
-Cinlum is an independent project. The upstream Plezy project does not publish,
-support, or endorse Cinlum, and its name, logo, service registrations, and app
-identifiers are not used as Cinlum's identity.
+The original code was written by [edde746](https://github.com/edde746) and contributors.
+Cinlum contributors developed the native Rust, SwiftUI, and Kotlin implementation
+and prepared the independently branded release on **12 December 2026**.
+The original contributions remain covered by GPL-3.0-only. The bundled
+[Velorra notices](licenses/rust/velorra-0.3.0/THIRD_PARTY_NOTICES.md) document
+the upstream source history.
 
 ## Application foundations
 

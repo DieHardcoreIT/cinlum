@@ -46,7 +46,7 @@ Get a build from [GitHub Releases](https://github.com/Dwayne1337/cinlum/releases
 
 The first public release appears after its release pull request is merged and the manual release workflow succeeds. Platform archives are not App Store or Microsoft Store listings. Current macOS downloads are ad-hoc signed, not notarized.
 
-[Installation and first run](docs/INSTALLING.md) covers runtime dependencies, signatures, checksums, and moving from an existing Plezy installation.
+[Installation and first run](docs/INSTALLING.md) covers runtime dependencies, signatures, checksums, and initial setup.
 
 ## Connect your library
 
@@ -77,6 +77,6 @@ Keep changes focused. Discuss substantial features in an issue before starting w
 
 ## License and acknowledgments
 
-Cinlum is a separately branded project derived from [Plezy](https://github.com/edde746/plezy), with native application work by the Cinlum contributors. It is not affiliated with or endorsed by Plezy, Plex, Jellyfin, or Emby.
+Cinlum is an independent project. Plex, Jellyfin, and Emby do not sponsor or endorse it.
 
 The application source is licensed under **[GNU GPL version 3 only](LICENSE)**. Third-party components retain their own licenses and copyright notices. [CREDITS.md](CREDITS.md), [COPYRIGHT](COPYRIGHT), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) record those attributions. [TRADEMARKS.md](TRADEMARKS.md) explains project identity and third-party names.

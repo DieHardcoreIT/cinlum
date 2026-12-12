@@ -11,11 +11,6 @@ unofficial build, or third-party service as an official Cinlum release.
 
 ## Other projects and services
 
-Plezy belongs to its upstream project. Cinlum acknowledges that origin in
-[CREDITS.md](CREDITS.md), but uses its own name, icons, identifiers, URL scheme,
-and website. The original upstream brand policy is retained under
-`licenses/origins/PLEZY-TRADEMARKS.md` solely as a historical notice.
-
 Plex, Jellyfin, Emby, and the other service or platform names referenced by the
 application remain the names or trademarks of their respective owners.
 Describing interoperability does not imply affiliation or endorsement and does

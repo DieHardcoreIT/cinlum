@@ -36,13 +36,10 @@ does not replace the required full text or copyright notice.
 
 ## Upstream project
 
-Cinlum grew from [Plezy](https://github.com/edde746/plezy), created by edde746 and
-contributors. The native implementation, rebrand, packaging, and release system
-are later changes. Public-release preparation is dated 12 December 2026.
-Cinlum retains GPL-3.0-only and acknowledges its origins. The upstream Plezy
-brand and service registrations are not granted by the GPL and are not used to
-identify Cinlum. The original upstream brand notice is retained for provenance
-under `licenses/origins/`.
+Cinlum is based on GPL-3.0-only code by edde746 and contributors. The native
+implementation, branding, packaging, and release system are subsequent changes
+prepared for public release on 12 December 2026. See [CREDITS.md](CREDITS.md)
+for attribution and the bundled Velorra notices for the source history.
 
 ## Android runtime sources
 

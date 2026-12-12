@@ -35,8 +35,8 @@ only a manifest license declaration; it is not presented as an upstream-authored
 copyright notice.
 
 `assets/` contains the original bundled font and shader notices; their source
-hashes are recorded in `asset-sources.json`. `origins/` preserves the old Plezy
-brand notice as historical provenance. `rust-std/` contains the attribution
+hashes are recorded in `asset-sources.json`.
+`rust-std/` contains the attribution
 inventory shipped by the pinned Rust toolchain, independently of Cargo crates.
 
 `apple/dependencies.json` records MPVKit's selected iOS framework archives,

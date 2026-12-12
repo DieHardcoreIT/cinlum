@@ -55,12 +55,8 @@ These platforms are currently supported as source builds, with simulator tests a
 
 Follow [BUILDING.md](BUILDING.md), then choose your own Apple signing team in Xcode. Simulator tests do not require a paid developer account. Physical-device installation requires a usable signing identity and provisioning. Apple media libraries carry their own LGPL/source-relink requirements; see [the notices](../THIRD_PARTY_NOTICES.md). The public release workflow deliberately does not distribute Apple mobile binaries until their complete codec source provenance is covered by the release package.
 
-## Moving from Plezy
+## First run
 
-Cinlum has its own app name, icon, URL scheme, and package identifiers.
-
-On desktop, Cinlum can reuse accessible legacy profile/database locations without copying an active SQLite database or discarding its write-ahead log. Existing Cinlum data takes priority. Existing profile PINs continue to work without being rewritten. New PIN-protected profiles use a Cinlum-specific format. Older versions of the app cannot unlock those new profiles, even when they share the same database.
-
-iOS and Android isolate applications by their app identifiers. Cinlum cannot read another installed app's private sandbox. Keep Plezy installed while you reconnect your servers and check your settings in Cinlum; do not expect an automatic mobile data migration. There is no claim of an import feature where the app does not provide one.
-
-Links for Cinlum use the cinlum:// scheme. Old plezy:// links belong to the old app and are not registered by Cinlum.
+Create a local profile, connect a server, and select the libraries you want to browse.
+Cinlum stores profiles and settings in its own `cinlum.sqlite3` database.
+Use `cinlum://` for links that open the app.
