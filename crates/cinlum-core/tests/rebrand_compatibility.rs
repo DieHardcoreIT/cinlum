@@ -23,6 +23,14 @@ fn legacy_database_preserves_profiles_pins_and_live_wal() {
     let profile = legacy
         .create_profile("Saved profile".into(), None, None, Some("1234".into()))
         .unwrap();
+    // Use the original release's stored digest for 1234, independent of today's writer.
+    let db = rusqlite::Connection::open(data.path().join("plezy.sqlite3")).unwrap();
+    let original = "332cb3d4b9a4de33202e4c551ff4c13a9b806f6446156c1ba24dd55895f467e9";
+    db.execute(
+        "UPDATE profiles SET pin_hash = ?1 WHERE id = ?2",
+        rusqlite::params![original, profile.id],
+    )
+    .unwrap();
     let engine = CinlumEngine::new(data.path().to_string_lossy().into()).unwrap();
     assert!(
         engine
@@ -43,6 +51,14 @@ fn legacy_database_preserves_profiles_pins_and_live_wal() {
             .id,
         profile.id
     );
+    let saved: String = db
+        .query_row(
+            "SELECT pin_hash FROM profiles WHERE id = ?1",
+            [&profile.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, original);
     assert!(!data.path().join("cinlum.sqlite3").exists());
 }
 
@@ -73,4 +89,27 @@ fn new_database_takes_precedence_inside_a_legacy_directory() {
         storage::database_path(data.path()),
         data.path().join("cinlum.sqlite3")
     );
+}
+
+#[test]
+fn new_profiles_use_versioned_cinlum_pins_across_restarts() {
+    let data = tempdir().unwrap();
+    let path = storage::database_path(data.path());
+    let profile = Storage::open(&path)
+        .unwrap()
+        .create_profile("New".into(), None, None, Some("1234".into()))
+        .unwrap();
+    let saved: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT pin_hash FROM profiles WHERE id = ?1",
+            [&profile.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(saved.starts_with("cinlum-v1:"));
+    let reopened = Storage::open(&path).unwrap();
+    assert!(reopened.switch_profile(&profile.id, None).is_err());
+    assert!(reopened.switch_profile(&profile.id, Some("0000")).is_err());
+    assert!(reopened.switch_profile(&profile.id, Some("1234")).is_ok());
 }

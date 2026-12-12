@@ -59,7 +59,7 @@ Follow [BUILDING.md](BUILDING.md), then choose your own Apple signing team in Xc
 
 Cinlum has its own app name, icon, URL scheme, and package identifiers.
 
-On desktop, Cinlum can reuse accessible legacy profile/database locations without copying an active SQLite database or discarding its write-ahead log. Existing Cinlum data takes priority. The stored PIN-hash format stays compatible.
+On desktop, Cinlum can reuse accessible legacy profile/database locations without copying an active SQLite database or discarding its write-ahead log. Existing Cinlum data takes priority. Existing profile PINs continue to work without being rewritten. New PIN-protected profiles use a Cinlum-specific format. Older versions of the app cannot unlock those new profiles, even when they share the same database.
 
 iOS and Android isolate applications by their app identifiers. Cinlum cannot read another installed app's private sandbox. Keep Plezy installed while you reconnect your servers and check your settings in Cinlum; do not expect an automatic mobile data migration. There is no claim of an import feature where the app does not provide one.
 

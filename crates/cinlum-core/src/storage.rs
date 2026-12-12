@@ -346,7 +346,7 @@ impl Storage {
 
         if let Some(expected_hash) = &pin_hash {
             match pin {
-                Some(supplied) if &hash_pin(supplied) == expected_hash => {}
+                Some(supplied) if pin_matches(supplied, expected_hash) => {}
                 _ => {
                     return Err(CinlumError::Auth {
                         message: "Invalid or missing profile PIN".into(),
@@ -1093,23 +1093,24 @@ impl Storage {
     }
 }
 
-fn hash_pin(pin: &str) -> String {
+fn pin_digest(domain: &[u8], pin: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    // This is a persisted hash domain, not product branding. Changing it would
-    // prevent existing profile PINs from unlocking after the Cinlum rename.
-    hasher.update(b"plezy-pin-v3:");
+    hasher.update(domain);
     hasher.update(pin.as_bytes());
     crate::encoding::hex_lower(&hasher.finalize())
 }
 
-#[cfg(test)]
-mod hash_tests {
-    #[test]
-    fn existing_pin_hashes_remain_valid_after_sha2_upgrade() {
-        assert_eq!(
-            super::hash_pin("1234"),
-            "332cb3d4b9a4de33202e4c551ff4c13a9b806f6446156c1ba24dd55895f467e9"
-        );
+fn hash_pin(pin: &str) -> String {
+    format!("cinlum-v1:{}", pin_digest(b"cinlum-pin-v1:", pin))
+}
+
+fn pin_matches(pin: &str, stored: &str) -> bool {
+    // Older releases stored a bare digest. Keep shared databases readable
+    // by the original app by leaving existing hashes untouched on unlock.
+    if stored.starts_with("cinlum-v1:") {
+        hash_pin(pin) == stored
+    } else {
+        pin_digest(b"plezy-pin-v3:", pin) == stored
     }
 }
