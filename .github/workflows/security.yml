@@ -79,5 +79,24 @@ jobs:
           cd "$RUNNER_TEMP"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz" | sha256sum --check
           tar -xzf gitleaks_8.30.1_linux_x64.tar.gz gitleaks
+      - name: Verify full GitHub App token detection
+        run: |
+          python3 - "$RUNNER_TEMP/gitleaks" <<'PY'
+          import json, subprocess, sys
+          legacy = "0123456789ab" * 3
+          tokens = {
+              "ghu_" + legacy,
+              "ghs_" + legacy,
+              "ghs_12345_eyJ." + "ab_cd-0123456789" * 30 + ".syntheticSignature0123456",
+          }
+          scan = subprocess.run(
+              [sys.argv[1], "stdin", "--config", ".gitleaks.toml", "--exit-code", "0",
+               "--report-format", "json", "--report-path", "-"],
+              input="\n".join(sorted(tokens)), text=True, stdout=subprocess.PIPE, check=True,
+          )
+          found = {item["Secret"] for item in json.loads(scan.stdout) if item["RuleID"] == "github-app-token"}
+          if found != tokens:
+              raise SystemExit("Gitleaks failed to match full synthetic GitHub App tokens")
+          PY
       - name: Scan without exposing findings in logs
         run: '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner --config .gitleaks.toml'
