@@ -153,8 +153,10 @@ mod tests {
     use tokio::net::TcpStream;
 
     async fn start_fixture() -> (CompanionRemoteService, std::net::SocketAddr) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        // Match production's bind address; clients still connect over loopback.
+        let listener = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+        let addr =
+            std::net::SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
         let service = CompanionRemoteService::new();
         let commands = Arc::new(Mutex::new(VecDeque::new()));
         let queue = commands.clone();
@@ -169,6 +171,30 @@ mod tests {
             stopped: false,
         });
         (service, addr)
+    }
+
+    async fn wait_for_hello(addr: std::net::SocketAddr) {
+        loop {
+            // A connection accepted just before shutdown can stall in either
+            // the WebSocket handshake or hello. Bound each attempt so it cannot
+            // consume the caller's entire restart deadline and prevent retries.
+            let attempt = async {
+                let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                    .await
+                    .ok()?;
+                client.next().await?.ok()
+            };
+            if let Ok(Some(message)) =
+                tokio::time::timeout(Duration::from_millis(100), attempt).await
+                && message.is_text()
+            {
+                let hello: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(hello["type"], "hello");
+                assert_eq!(hello["client"], "Cinlum");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
@@ -199,19 +225,34 @@ mod tests {
             service.stop();
             service.start(addr.port());
         }
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if let Ok((mut client, _)) =
-                    tokio_tungstenite::connect_async(format!("ws://{addr}")).await
-                {
-                    assert!(client.next().await.unwrap().unwrap().is_text());
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), wait_for_hello(addr))
+            .await
+            .expect("the final remote generation must accept a new client within one second");
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_retries_when_a_retired_connection_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // A TCP connection can be established against a retiring listener
+            // without its WebSocket handshake ever completing. Keep that socket
+            // alive while a subsequent connection reaches the ready generation.
+            let (_retired, _) = listener.accept().await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut client = accept_async_with_config(stream, None).await.unwrap();
+            let hello = json!({ "type": "hello", "client": "Cinlum" });
+            client
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    hello.to_string().into(),
+                ))
+                .await
+                .unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(1), wait_for_hello(addr))
+            .await
+            .expect("a stale handshake must not prevent a subsequent readiness probe");
+        server.await.unwrap();
     }
 
     #[tokio::test]

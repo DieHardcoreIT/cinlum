@@ -336,7 +336,7 @@ jobs:
           Path("release-notes.md").write_text(notes)
           gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}")
           args = ["release", "create", tag, "--repo", repo, "--verify-tag", "--draft",
-                  "--title", f"Cinlum {manifest['version']}", "--generate-notes", "--notes-file", "release-notes.md"]
+                  "--target", sha, "--title", f"Cinlum {manifest['version']}", "--generate-notes", "--notes-file", "release-notes.md"]
           if nightly:
               args += ["--prerelease", "--latest=false"]
           gh(*args)

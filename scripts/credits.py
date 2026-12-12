@@ -34,7 +34,9 @@ def json_bytes(value):
 
 def source_notices(package_root):
     result = {}
-    for candidate in sorted(package_root.rglob("*")):
+    # Windows Path ordering folds case. Sort the original component strings so
+    # notice arrays and each package's first-notice link match on every host.
+    for candidate in sorted(package_root.rglob("*"), key=lambda path: path.relative_to(package_root).parts):
         relative = candidate.relative_to(package_root)
         if any(part in (".git", "target", "node_modules") for part in relative.parts):
             continue

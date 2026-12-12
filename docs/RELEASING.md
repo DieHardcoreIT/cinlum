@@ -40,6 +40,8 @@ gh workflow run release.yml --repo Dwayne1337/cinlum --ref nightly -f channel=ni
 
 The workflow refuses a channel/branch mismatch and an existing release tag. The exact dispatch commit is frozen before builds begin. No job substitutes a later branch head.
 
+Merge changes under .github/workflows/ into main before releasing them from nightly, then bring the reviewed workflow changes into nightly. GitHub's built-in workflow token cannot create or update a release whose target introduces workflow-file changes relative to the default branch. The release intentionally uses that limited token; see [GitHub's release API permissions](https://docs.github.com/en/rest/releases/releases#create-a-release).
+
 ## What must pass
 
 The release workflow calls the same complete CI workflow as a pull request, including all desktop platforms, native Apple simulator tests, unsigned Apple device builds, Android unit/lint/emulator tests, dependency review where applicable, and Rust vulnerability checks.

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Keep release credits independent of Cargo cache versus vendor layout."""
+"""Keep release credits independent of source layout and host platform."""
 
 import importlib.util
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
 import sys
 import tempfile
@@ -19,6 +19,42 @@ SPEC.loader.exec_module(CREDITS)
 
 
 class CreditsSourceLayoutTests(unittest.TestCase):
+    def test_notice_order_matches_on_posix_and_windows_paths(self):
+        notices = {
+            "LICENSE": b"Root license\r\n",
+            "copyright": b"Original copyright\n",
+            "docs/LICENSE": b"Nested license\n",
+            "docs-other/LICENSE": b"Another nested license\n",
+            "THIRD_PARTY_NOTICES.md": b"Additional notices\n",
+        }
+
+        class FixtureIO:
+            def rglob(self, pattern):
+                return (self / relative for relative in notices)
+
+            def is_file(self):
+                return True
+
+            def is_symlink(self):
+                return False
+
+            def read_bytes(self):
+                return notices[self.relative_to("fixture").as_posix()]
+
+        class PosixFixturePath(FixtureIO, PurePosixPath):
+            pass
+
+        class WindowsFixturePath(FixtureIO, PureWindowsPath):
+            pass
+
+        posix = CREDITS.source_notices(PosixFixturePath("fixture"))
+        windows = CREDITS.source_notices(WindowsFixturePath("fixture"))
+        expected = ["LICENSE", "THIRD_PARTY_NOTICES.md", "copyright",
+                    "docs/LICENSE", "docs-other/LICENSE"]
+        self.assertEqual(list(posix), expected)
+        self.assertEqual(list(windows), expected)
+        self.assertEqual(windows, notices)
+
     def test_utf8_metadata_and_credit_files_under_windows_codepage_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
