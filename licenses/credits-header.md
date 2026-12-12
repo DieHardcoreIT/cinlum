@@ -32,6 +32,7 @@ identifiers are not used as Cinlum's identity.
 | [Kotlin](https://kotlinlang.org/), [AndroidX](https://developer.android.com/jetpack/androidx), and [Jetpack Compose](https://developer.android.com/compose) | Native Android interface and lifecycle | Apache-2.0 |
 | [Coil](https://github.com/coil-kt/coil) | Android image loading | Apache-2.0 |
 | [JNA](https://github.com/java-native-access/jna) | Android/JVM native access used by UniFFI | Apache-2.0 OR LGPL-2.1-or-later; bundled native libffi has its own notices |
+| [AndroidX graphics-path](https://developer.android.com/jetpack/androidx/releases/graphics) | Native C++ path iteration used by Compose | Apache-2.0; original AOSP source headers and native build recipe are preserved |
 
 ## Media playback
 
@@ -94,6 +95,14 @@ and notices are listed in [licenses/android-dependencies.json](licenses/android-
 This inventory includes the Kotlin/AndroidX libraries, Media3, Coil, JNA/libffi,
 and rustls-platform-verifier. Test-only libraries remain identified separately
 in the Gradle build file.
+
+Release source archives include the exact runtime Maven source JARs and pinned
+native source/build trees for JNA/libffi, graphics-path, and the Rustls Android
+verifier. The reviewed URLs, hashes, byte sizes, and explicit empty/metadata-only
+exceptions are in [licenses/android-source.json](licenses/android-source.json).
+The [source-bundle guide](licenses/android-source-README.md) explains rebuilding
+and replacing those components. The Android package gate checks that every
+shipped native library is covered by this inventory.
 
 The Rust 1.100.1 standard-library attribution inventory is retained in
 [licenses/rust-std/COPYRIGHT-library.html](licenses/rust-std/COPYRIGHT-library.html).

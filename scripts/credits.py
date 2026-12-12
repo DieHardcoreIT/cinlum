@@ -52,7 +52,7 @@ def source_notices(package_root):
 
 
 def read_overrides():
-    entries = json.loads((LICENSES / "upstream-sources.json").read_text())
+    entries = json.loads((LICENSES / "upstream-sources.json").read_text(encoding="utf-8"))
     result = {}
     for entry in entries:
         if "error" in entry or not entry.get("files"):
@@ -78,7 +78,7 @@ def generate():
         for package in locked["package"]
     }
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT, text=True
+        ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT, text=True, encoding="utf-8"
     ))
     workspace = set(metadata["workspace_members"])
     overrides = read_overrides()
@@ -120,7 +120,7 @@ def generate():
         "scope": "All non-workspace packages resolved by cargo metadata --locked; includes platform, build and test dependencies.",
         "packages": packages,
     })
-    header = (LICENSES / "credits-header.md").read_text().rstrip()
+    header = (LICENSES / "credits-header.md").read_text(encoding="utf-8").rstrip()
     rows = [header, "", "## Complete Rust dependency inventory", "",
             f"This build resolves **{len(packages)} third-party Rust packages**. The list includes",
             "platform-specific, build, and test dependencies; an individual binary uses a subset.",
@@ -148,7 +148,7 @@ def verify_static_inputs():
         path = LICENSES / manifest_name
         if not path.exists():
             continue
-        manifest = json.loads(path.read_text())
+        manifest = json.loads(path.read_text(encoding="utf-8"))
         for item in manifest["files"]:
             source = ROOT / item["path"]
             if not source.resolve().is_relative_to(ROOT):
@@ -156,15 +156,15 @@ def verify_static_inputs():
             if sha256(source.read_bytes()) != item["sha256"]:
                 raise ValueError(f"Changed notice/source input: {item['path']}; update its provenance manifest")
         if "rust_version" in manifest:
-            toolchain = (ROOT / "rust-toolchain.toml").read_text()
+            toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
             if f'channel = "{manifest["rust_version"]}"' not in toolchain:
                 raise ValueError("Refresh the Rust standard-library notices for the pinned toolchain")
     path = LICENSES / "apple/dependencies.json"
     if path.exists():
-        manifest = json.loads(path.read_text())
-        if manifest["mpvkit_revision"] not in (ROOT / "apps/apple/project.yml").read_text():
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest["mpvkit_revision"] not in (ROOT / "apps/apple/project.yml").read_text(encoding="utf-8"):
             raise ValueError("MPVKit pin changed; refresh Apple provenance and notices")
-        if manifest["ffmpeg_revision"] not in (ROOT / "scripts/apple-codecs.py").read_text():
+        if manifest["ffmpeg_revision"] not in (ROOT / "scripts/apple-codecs.py").read_text(encoding="utf-8"):
             raise ValueError("FFmpeg pin changed; refresh Apple provenance and notices")
 
 
@@ -172,7 +172,7 @@ def append_platform_credits(rows):
     actions = set()
     for workflow in (ROOT / ".github/workflows").glob("*.yml"):
         actions.update(re.findall(
-            r"(?m)^\s*(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([a-f0-9]{40})", workflow.read_text()
+            r"(?m)^\s*(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([a-f0-9]{40})", workflow.read_text(encoding="utf-8")
         ))
     if actions:
         rows.extend(["## GitHub Actions used by CI and releases", "",
@@ -188,7 +188,7 @@ def append_platform_credits(rows):
         rows.append("")
     path = LICENSES / "android-dependencies.json"
     if path.exists():
-        android = json.loads(path.read_text())["packages"]
+        android = json.loads(path.read_text(encoding="utf-8"))["packages"]
         rows.extend(["## Complete Android dependency inventory", "",
                      f"The locked runtime and test graphs resolve **{len(android)} Android components**.",
                      "A `runtime` row is part of the release classpath; `tests` marks a test-only component.",
@@ -205,7 +205,7 @@ def append_platform_credits(rows):
                      "graph and verifies the notices with `python3 scripts/android-credits.py --check`.", ""])
     path = LICENSES / "apple/dependencies.json"
     if path.exists():
-        apple = json.loads(path.read_text())
+        apple = json.loads(path.read_text(encoding="utf-8"))
         rows.extend(["## Apple media framework inputs", "",
                      "The pinned MPVKit iOS product resolves these binary framework archives. Their",
                      "checksums and immutable build-recipe revisions are recorded in",

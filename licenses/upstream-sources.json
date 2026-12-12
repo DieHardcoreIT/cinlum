@@ -759,13 +759,15 @@
       },
       {
         "path": "licenses/upstream/rustls-platform-verifier-android-0.2.0/android-release-support/LICENSE-APACHE",
-        "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-APACHE",
-        "sha256": "154397a08d0cb342110281129971868cd562542d0780b0d10722788cd11a1399"
+        "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-APACHE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "resolved_from_symlink": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-APACHE"
       },
       {
         "path": "licenses/upstream/rustls-platform-verifier-android-0.2.0/android-release-support/LICENSE-MIT",
-        "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-MIT",
-        "sha256": "72af89a828df52a9dcc42512ed64663b3b8d7961dd7a5586d44478eede82bc7a"
+        "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-MIT",
+        "sha256": "1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c",
+        "resolved_from_symlink": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-MIT"
       }
     ]
   },

@@ -81,6 +81,7 @@ if [[ "$OS" == "Darwin" ]]; then
     <true/>
     <key>NSAppTransportSecurity</key>
     <dict>
+        <!-- Supports user-configured HTTP media servers; see SECURITY.md. -->
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>

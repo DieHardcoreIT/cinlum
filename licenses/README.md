@@ -14,6 +14,13 @@ they came from. It does not relicense dependencies under Cinlum's GPL license.
    the package's immutable upstream source and recorded in `upstream-sources.json`.
 4. Run both commands with `--check`. CI performs these checks independently.
 
+An Android runtime change also requires reviewing `android-source.json`: keep
+the exact Maven source JAR hashes and any native source/build revisions current.
+Run `python3 scripts/android-source.py --check` for coverage. Release source
+packaging calls `--bundle DESTINATION` to fetch and verify the actual sources;
+APK packaging calls `--verify-apk FILE` to reject unaccounted native libraries.
+The source bundle and rebuild process are described in `android-source-README.md`.
+
 `rust/` and `android/` are generated from the exact resolved package archives.
 Rust archive checksums come from `Cargo.lock`, so a registry-cache checkout and
 the corresponding vendored source archive produce the same inventory. Archived

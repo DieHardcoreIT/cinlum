@@ -17,8 +17,10 @@ esac
 rust_bin_dir="$(dirname "$(rustup which rustc)")"
 export PATH="$rust_bin_dir:$PATH"
 out="$PWD/target/apple-ci/$platform-$family"
-derived_data="${CINLUM_APPLE_DERIVED_DATA:-$out/DerivedData}"
-mkdir -p "$out"
+# Keep Xcode's incremental state outside the Cargo cache cleanup boundary too.
+build_root="${RUNNER_TEMP:-$PWD/.local/ci-tools}/cinlum-apple-build"
+derived_data="${CINLUM_APPLE_DERIVED_DATA:-$build_root/DerivedData-$platform-$family}"
+mkdir -p "$out" "$build_root"
 {
   xcodebuild -version
   xcrun --sdk "$sdk" --show-sdk-version
@@ -26,20 +28,7 @@ mkdir -p "$out"
   git rev-parse HEAD
 } > "$out/toolchain.txt"
 
-# Resolve XcodeGen from a reviewed commit if the exact tool is not preinstalled.
-xcodegen_bin="$(command -v xcodegen || true)"
-if [[ -z "$xcodegen_bin" ]] || [[ "$("$xcodegen_bin" --version)" != 'Version: 2.49.0' ]]; then
-  tool="$PWD/target/ci-tools/XcodeGen"
-  if [[ ! -d "$tool/.git" ]]; then
-    mkdir -p "$tool"
-    git -C "$tool" init --quiet
-    git -C "$tool" fetch --quiet --depth 1 https://github.com/yonaskolb/XcodeGen.git 45ad520d50c26f42b0f4e823e8dd5e18e3ae27c9
-    git -C "$tool" checkout --quiet --detach FETCH_HEAD
-  fi
-  [[ "$(git -C "$tool" rev-parse HEAD)" == 45ad520d50c26f42b0f4e823e8dd5e18e3ae27c9 ]]
-  swift build --package-path "$tool" --configuration release --product xcodegen
-  xcodegen_bin="$tool/.build/release/xcodegen"
-fi
+xcodegen_bin="$(bash scripts/ci/github-xcodegen.sh)"
 
 rustup target add "$rust_target"
 cargo build --locked -p cinlum-core --release
@@ -60,7 +49,7 @@ cargo rustc --locked --lib --crate-type staticlib -p cinlum-core --release --tar
 args=(
   -project apps/apple/Cinlum.xcodeproj -scheme "Cinlum-$platform"
   -configuration Release -sdk "$sdk" -derivedDataPath "$derived_data"
-  -clonedSourcePackagesDirPath "$PWD/target/apple-packages"
+  -clonedSourcePackagesDirPath "$build_root/SourcePackages"
   CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES
 )
 if [[ "$mode" == simulator ]]; then

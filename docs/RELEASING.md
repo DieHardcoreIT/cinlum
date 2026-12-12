@@ -50,11 +50,13 @@ Only after the gate succeeds does it build release artifacts from the frozen sou
 - Windows x64 portable archive.
 - Linux x64 and ARM64 archives.
 - Signed Android APK containing both supported ABIs.
-- Matching source archive with exact vendored Rust dependencies, license notices, and rebuild instructions.
+- Matching source archive with exact vendored Rust dependencies, Android runtime source archives and native build provenance, license notices, and rebuild instructions.
 
 The source archive starts from Git-tracked files at the frozen commit. It never packages a developer's working folder, private Git history, local signing directory, database, or build cache. Its deliberate version-stamp changes match those used to build the binaries.
 
-The publication job creates release-manifest.json and SHA256SUMS, verifies them, generates GitHub build attestations, creates an immutable tag, and uploads a draft. It verifies the complete uploaded asset set and sizes before optionally making the release public. Nightlies are always prereleases and never change Latest.
+Source packaging validates the copied Rust dependency notices with an empty Cargo cache in offline mode. It also collects the Android runtime sources described by licenses/android-source.json, verifies their exact hashes and sizes, and fails if a required source is missing or changed. The android-source/ directory contains Java/Kotlin source archives plus native source and build provenance for the libraries present in the APK.
+
+The publication job creates release-manifest.json and SHA256SUMS, verifies them, generates GitHub build attestations, creates an immutable tag, and uploads a draft. Release notes combine the exact source/build identity and installation limits with GitHub's generated change list, using the categories in .github/release.yml. The job verifies the complete uploaded asset set and sizes before optionally making the release public. Nightlies are always prereleases and never change Latest.
 
 ## Signing and distribution scope
 

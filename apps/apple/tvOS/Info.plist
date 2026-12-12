@@ -26,6 +26,7 @@
     <string>Cinlum discovers and connects to Plex, Jellyfin, and Emby media servers on your local network.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
+        <!-- Supports user-configured HTTP media servers; see SECURITY.md. -->
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>

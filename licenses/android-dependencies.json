@@ -2158,6 +2158,12 @@
         {
           "path": "licenses/standard/Apache-2.0.txt",
           "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"
+        },
+        {
+          "description": "Unmodified native source copyright/license headers, with file mapping.",
+          "path": "licenses/android-upstream/graphics-path-1.0.1/NOTICE.txt",
+          "sha256": "b80c512d5c44274db3deb50519b584b73f20fdf87477d2e07877f5c7ef18b0af",
+          "source": "https://android.googlesource.com/platform/frameworks/support/+archive/8a05a22af450d589ef911d772a001a49dcb05b71/graphics/graphics-path.tar.gz"
         }
       ],
       "scopes": [
@@ -5155,13 +5161,15 @@
         },
         {
           "path": "licenses/upstream/rustls-platform-verifier-android-0.2.0/android-release-support/LICENSE-APACHE",
-          "sha256": "154397a08d0cb342110281129971868cd562542d0780b0d10722788cd11a1399",
-          "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-APACHE"
+          "resolved_from_symlink": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-APACHE"
         },
         {
           "path": "licenses/upstream/rustls-platform-verifier-android-0.2.0/android-release-support/LICENSE-MIT",
-          "sha256": "72af89a828df52a9dcc42512ed64663b3b8d7961dd7a5586d44478eede82bc7a",
-          "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-MIT"
+          "resolved_from_symlink": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/LICENSE-MIT",
+          "sha256": "1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c",
+          "source": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-MIT"
         }
       ],
       "scopes": [

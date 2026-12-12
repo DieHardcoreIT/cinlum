@@ -24,6 +24,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: '1.100.1'
   CARGO_INCREMENTAL: '0'
+  PYTHONUTF8: '1'
 
 jobs:
   dependency-audit:
@@ -52,6 +53,7 @@ jobs:
         run: |
           python3 scripts/version.py check
           python3 scripts/credits.py --check
+          python3 scripts/android-source.py --check
       - name: Test build and release helpers
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: Validate GitHub workflows

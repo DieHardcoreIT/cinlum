@@ -25,6 +25,7 @@ env:
   RUSTUP_TOOLCHAIN: '1.100.1'
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  PYTHONUTF8: '1'
 
 jobs:
   prepare:
@@ -225,7 +226,7 @@ jobs:
           retention-days: 7
 
   source:
-    name: Corresponding source and locked Rust dependencies
+    name: Corresponding source and locked dependency sources
     needs: [prepare, checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -326,7 +327,7 @@ jobs:
           notes = (
               f"Cinlum {manifest['version']}\n\n"
               f"Source commit: {sha}\nChannel: {manifest['channel']}\nBuild: {manifest['build']}\n\n"
-              "Includes desktop archives, a signed Android APK, and the matching source with vendored Rust dependencies.\n\n"
+              "Includes desktop archives, a signed Android APK, and matching application, Rust, and Android runtime dependency sources.\n\n"
               "Desktop playback requires a separately installed libmpv. macOS archives are ad-hoc signed, not notarized; Windows binaries are not Authenticode signed. "
               "Apple mobile/TV applications remain source builds; simulator tests and unsigned device builds run in CI.\n\n"
               "See docs/INSTALLING.md, CREDITS.md and THIRD_PARTY_NOTICES.md in the source. "
@@ -335,7 +336,7 @@ jobs:
           Path("release-notes.md").write_text(notes)
           gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}")
           args = ["release", "create", tag, "--repo", repo, "--verify-tag", "--draft",
-                  "--title", f"Cinlum {manifest['version']}", "--notes-file", "release-notes.md"]
+                  "--title", f"Cinlum {manifest['version']}", "--generate-notes", "--notes-file", "release-notes.md"]
           if nightly:
               args += ["--prerelease", "--latest=false"]
           gh(*args)

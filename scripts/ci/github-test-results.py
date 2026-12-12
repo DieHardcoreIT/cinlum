@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 
 def xctest_counts(path):
-    summary = json.loads(path.read_text())
+    summary = json.loads(path.read_text(encoding="utf-8"))
     passed = int(summary.get("passedTests", 0))
     failed = int(summary.get("failedTests", 0))
     # Xcode's summary schema includes these fields across supported runner images.

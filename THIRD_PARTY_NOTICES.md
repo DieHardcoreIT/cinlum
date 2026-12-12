@@ -44,6 +44,27 @@ brand and service registrations are not granted by the GPL and are not used to
 identify Cinlum. The original upstream brand notice is retained for provenance
 under `licenses/origins/`.
 
+## Android runtime sources
+
+The matching source release includes an `android-source/` directory. Its manifest
+maps the locked runtime graph to exact Maven Java/Kotlin source archives and
+immutable native/upstream source trees, with download URLs, byte sizes, and
+SHA-256 hashes. JNA's native/libffi sources and build scripts, AndroidX
+graphics-path's C++/CMake/Gradle module, and the Rustls verifier's Kotlin/Gradle
+project are included. Cinlum uses JNA's Apache-2.0 license option and preserves
+both original offered license texts. Native graphics-path's original AOSP
+copyright/license headers are also included in the notices.
+
+The Rust core and all locked Cargo dependencies are in the same source release.
+Android SDK/NDK and platform media codecs remain system/build prerequisites;
+the APK does not contain MPVKit or FFmpeg. Metadata-only and executable-empty
+compatibility artifacts are recorded explicitly, and test-only dependency
+sources are outside the runtime bundle. See
+[licenses/android-source-README.md](licenses/android-source-README.md) for source
+locations and rebuild/replacement instructions. The collector fails if a
+required source is missing or its bytes change, and release packaging checks
+that the APK's native libraries match the reviewed source coverage.
+
 ## Apple media libraries and relinking
 
 iPhone and iPad build against MPVKit's **LGPL** product, not its `-GPL` product,

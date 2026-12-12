@@ -53,7 +53,7 @@ def main(argv):
     udid = subprocess.check_output([
         "xcrun", "simctl", "create", f"Cinlum CI {family} {uuid.uuid4()}",
         device["identifier"], runtime["identifier"],
-    ], text=True).strip()
+    ], text=True, encoding="utf-8").strip()
     uuid.UUID(udid)
     print(udid)
 

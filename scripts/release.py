@@ -26,10 +26,10 @@ def run(args: list[str], cwd: Path = ROOT, **kwargs):
 
 
 def metadata(root: Path = ROOT) -> dict:
-    data = json.loads((root / "release-version.json").read_text())
+    data = json.loads((root / "release-version.json").read_text(encoding="utf-8"))
     if data["name"] != "Cinlum" or data["channel"] not in {"stable", "nightly"}:
         raise ValueError("Invalid release metadata")
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, encoding="utf-8").strip()
     if data["commit"] != head:
         raise ValueError("Release stamp does not match the checked-out commit")
     run([sys.executable, "scripts/version.py", "check"], root)
@@ -55,18 +55,18 @@ def validate_identity(actual: dict, expected: dict, platform: str) -> None:
 
 
 def verify_binary(binary: Path, data: dict, platform: str, root: Path) -> None:
-    actual = json.loads(subprocess.check_output([str(binary), "--version", "--json"], cwd=root, text=True))
+    actual = json.loads(subprocess.check_output([str(binary), "--version", "--json"], cwd=root, text=True, encoding="utf-8"))
     validate_identity(actual, data, platform)
 
 
-def verify_android(apk: Path, data: dict) -> None:
+def verify_android(apk: Path, data: dict, root: Path = ROOT) -> None:
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if not sdk:
         raise ValueError("ANDROID_HOME is required to verify the release APK")
     build_tools = Path(sdk) / "build-tools/36.0.0"
     suffix = ".bat" if os.name == "nt" else ""
     run([str(build_tools / ("apksigner" + suffix)), "verify", "--verbose", str(apk)])
-    output = subprocess.check_output([str(build_tools / ("aapt.exe" if os.name == "nt" else "aapt")), "dump", "badging", str(apk)], text=True)
+    output = subprocess.check_output([str(build_tools / ("aapt.exe" if os.name == "nt" else "aapt")), "dump", "badging", str(apk)], text=True, encoding="utf-8")
     package_line = next((line for line in output.splitlines() if line.startswith("package:")), "")
     fields = dict(re.findall(r"(\w+)='([^']*)'", package_line))
     if fields.get("name") != "com.cinlum.android" or fields.get("versionName") != data["version"] or fields.get("versionCode") != str(data["build"]):
@@ -79,16 +79,18 @@ def verify_android(apk: Path, data: dict) -> None:
         for notice in ("LICENSE", "COPYRIGHT", "CREDITS.md", "THIRD_PARTY_NOTICES.md", "TRADEMARKS.md"):
             if f"assets/{notice}" not in names:
                 raise ValueError(f"APK is missing {notice}")
+    run([sys.executable, "scripts/android-source.py", "--verify-apk", str(apk)], root)
 
 
 def write_identity(directory: Path, data: dict) -> None:
-    (directory / "release-version.json").write_text(json.dumps(data, indent=2) + "\n")
+    (directory / "release-version.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     (directory / "SOURCE.txt").write_text(
         f"Cinlum {data['version']}\n"
         f"Source commit: {data['commit']}\n"
         f"Source tag: {data['tag']}\n"
         f"https://github.com/Dwayne1337/cinlum/tree/{data['commit']}\n"
-        "The matching source archive is attached to the same GitHub Release.\n"
+        "The matching source archive is attached to the same GitHub Release.\n",
+        encoding="utf-8",
     )
 
 
@@ -126,7 +128,7 @@ def package(platform: str, root: Path = ROOT) -> Path:
         source = root / "apps/android/app/build/outputs/apk/release/app-release.apk"
         if not source.is_file():
             raise ValueError("Expected signed app-release.apk; unsigned APKs are never released")
-        verify_android(source, data)
+        verify_android(source, data, root)
         output = dist / (name + ".apk")
         shutil.copy2(source, output)
         return output
@@ -147,7 +149,7 @@ def package(platform: str, root: Path = ROOT) -> Path:
                 info = plistlib.load(handle)
             if (info.get("CFBundleIdentifier"), info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")) != ("com.cinlum.desktop", data["base_version"], str(data["build"])):
                 raise ValueError("macOS bundle identity/version differs from the release stamp")
-            min_versions = re.findall(r"\bminos\s+(\d+)\.(\d+)", subprocess.check_output(["vtool", "-show-build", str(binary)], text=True))
+            min_versions = re.findall(r"\bminos\s+(\d+)\.(\d+)", subprocess.check_output(["vtool", "-show-build", str(binary)], text=True, encoding="utf-8"))
             if not min_versions or any(tuple(map(int, item)) > (14, 0) for item in min_versions):
                 raise ValueError("macOS binary does not meet the advertised macOS 14 minimum")
             run(["codesign", "--verify", "--deep", "--strict", str(app)], root)
@@ -166,11 +168,11 @@ def package(platform: str, root: Path = ROOT) -> Path:
                 icons = stage / "share/icons/hicolor/scalable/apps"
                 applications.mkdir(parents=True)
                 icons.mkdir(parents=True)
-                shutil.copy2(root / "assets/cinlum.desktop", applications / "cinlum.desktop")
+                shutil.copy2(root / "assets/com.cinlum.desktop.desktop", applications / "com.cinlum.desktop.desktop")
                 shutil.copy2(root / "assets/cinlum.svg", icons / "cinlum.svg")
         run([sys.executable, "scripts/credits.py", "--bundle", str(stage / "licenses")], root)
         write_identity(stage, data)
-        (stage / "START_HERE.txt").write_text(start_here(platform))
+        (stage / "START_HERE.txt").write_text(start_here(platform), encoding="utf-8")
         if platform.startswith("linux"):
             output = dist / (name + ".tar.gz")
             with tarfile.open(output, "w:gz") as archive:
@@ -212,17 +214,19 @@ def source_archive(root: Path = ROOT) -> Path:
         # Ship the exact resolved Rust source, including Git dependencies.
         config = subprocess.check_output(
             ["cargo", "vendor", "--locked", "--versioned-dirs", str(source / "vendor")],
-            cwd=root, text=True,
+            cwd=root, text=True, encoding="utf-8",
         )
         config = config.replace(str(source / "vendor"), "vendor")
         (source / ".cargo").mkdir(exist_ok=True)
         (source / ".cargo/config.toml").write_text(
-            "# Vendored sources for this exact release; no Git history or credentials.\n" + config
+            "# Vendored sources for this exact release; no Git history or credentials.\n" + config,
+            encoding="utf-8",
         )
         # Verify the distributed source itself, with no global registry/Git cache.
         # This also proves notice generation works with Cargo's vendor layout.
         source_env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_HOME=str(temp / "cargo-home"))
         run([sys.executable, "scripts/credits.py", "--check"], source, env=source_env)
+        run([sys.executable, "scripts/android-source.py", "--bundle", str(source / "android-source")], source)
         write_identity(source, data)
         (source / "REBUILD.txt").write_text(
             "See docs/BUILDING.md for native SDK/runtime prerequisites.\n"
@@ -230,8 +234,10 @@ def source_archive(root: Path = ROOT) -> Path:
             "Use bash scripts/build-desktop.sh (macOS/Linux) or scripts/build-desktop.ps1 (Windows) after installing native build prerequisites.\n"
             "Those scripts load the release identity automatically; vendored Cargo sources prevent registry/Git dependency fetches.\n"
             "The release-version.json file records the exact channel, commit, version and build number.\n"
-            "Android Maven artifacts and Apple SDK/media build dependencies use the pinned sources/coordinates documented in licenses/.\n"
-            "No Apple mobile binaries are distributed by this release workflow.\n"
+            "Matching Android runtime sources are included in android-source/ with the pinned manifest and native rebuild provenance.\n"
+            "Android build tools/test dependencies and Apple SDK/media dependencies use the pinned coordinates documented in licenses/.\n"
+            "No Apple mobile binaries are distributed by this release workflow.\n",
+            encoding="utf-8",
         )
         with tarfile.open(output, "w:gz") as archive:
             archive.add(source, arcname=name)
@@ -268,9 +274,9 @@ def finalize(directory: Path, data: dict) -> dict:
         raise ValueError("Missing release assets: " + ", ".join(sorted(REQUIRED_KINDS - kinds)))
     manifest = {**data, "artifacts": artifacts}
     manifest_path = directory / "release-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     checksum_files = sorted([*files, manifest_path])
-    (directory / "SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in checksum_files))
+    (directory / "SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in checksum_files), encoding="utf-8")
     return manifest
 
 

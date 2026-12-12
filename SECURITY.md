@@ -12,7 +12,11 @@ Security fixes target the latest stable version on main. Nightly builds are deve
 
 ## Trust boundaries
 
-Cinlum connects to user-configured media servers and handles their access tokens and media responses. Prefer HTTPS outside a trusted local network. The optional developer debug bridge is excluded from production packages.
+Cinlum connects to user-configured media servers and handles their access tokens and media responses. HTTP server and media URLs remain supported, including discovered servers and hostnames reached through a private VPN. Cinlum does not enforce HTTPS or restrict HTTP to a static list of LAN addresses. The platform transport exceptions preserve this compatibility; they are not a security boundary.
+
+HTTP does not encrypt credentials, access tokens, or media. Use HTTPS for connections across untrusted networks, or a trusted encrypted VPN to your server. Configure only servers you trust. A server may supply additional artwork and playback URLs, so its trust extends beyond the initially entered address. A future stricter connection policy needs to cover the shared Rust clients and native playback/image loaders together; changing an Apple or Android manifest alone would not provide that policy.
+
+The optional developer debug bridge is excluded from production packages.
 
 Pull-request CI uses read-only repository tokens and no release secrets. Release signing credentials are restricted to manually dispatched release jobs. All released assets identify their source commit and include SHA-256 checksums. Third-party runtime components, including a separately installed desktop libmpv, must be updated by their own package manager or distribution process.
 

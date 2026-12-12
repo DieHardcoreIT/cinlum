@@ -22,7 +22,7 @@ WORKSPACE_PACKAGES = {"cinlum-core", "cinlum-desktop", "uniffi-bindgen"}
 
 
 def base_version(root: Path = ROOT) -> str:
-    version = (root / "VERSION").read_text().strip()
+    version = (root / "VERSION").read_text(encoding="utf-8").strip()
     match = SEMVER.fullmatch(version)
     if not match or any(int(part) > 65535 for part in match.groups()):
         raise ValueError("VERSION must be X.Y.Z, without leading zeros; each part <= 65535")
@@ -30,11 +30,11 @@ def base_version(root: Path = ROOT) -> str:
 
 
 def replace_exact(path: Path, pattern: str, replacement: str, count: int | None = None) -> None:
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     result, matches = re.subn(pattern, lambda _: replacement, text, flags=re.MULTILINE)
     if matches == 0 or (count is not None and matches != count):
         raise ValueError(f"{path}: expected {count or 'at least one'} version markers, found {matches}")
-    path.write_text(result)
+    path.write_text(result, encoding="utf-8")
 
 
 def sync(version: str, build: int = 1, base: str | None = None, root: Path = ROOT) -> None:
@@ -45,13 +45,13 @@ def sync(version: str, build: int = 1, base: str | None = None, root: Path = ROO
         f'version = "{version}"', 1,
     )
     lock_path = root / "Cargo.lock"
-    lock = lock_path.read_text()
+    lock = lock_path.read_text(encoding="utf-8")
     for package in sorted(WORKSPACE_PACKAGES):
         pattern = rf'(\[\[package\]\]\nname = "{re.escape(package)}"\nversion = ")[^"]+(")'
         lock, matches = re.subn(pattern, lambda m: m[1] + version + m[2], lock)
         if matches != 1:
             raise ValueError(f"Cargo.lock must contain exactly one {package} package")
-    lock_path.write_text(lock)
+    lock_path.write_text(lock, encoding="utf-8")
     replace_exact(
         root / "apps/apple/project.yml",
         r'        MARKETING_VERSION: "[^"]+"',
@@ -85,30 +85,30 @@ def sync(version: str, build: int = 1, base: str | None = None, root: Path = ROO
 def check(root: Path = ROOT) -> None:
     base = base_version(root)
     stamp_path = root / "release-version.json"
-    stamp = json.loads(stamp_path.read_text()) if stamp_path.exists() else None
+    stamp = json.loads(stamp_path.read_text(encoding="utf-8")) if stamp_path.exists() else None
     version = stamp["version"] if stamp else base
     build = stamp["build"] if stamp else 1
     if stamp and stamp["base_version"] != base:
         raise ValueError("Release stamp base differs from VERSION")
-    cargo = tomllib.loads((root / "Cargo.toml").read_text())
+    cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     if cargo["workspace"]["package"]["version"] != version:
         raise ValueError("Cargo.toml version differs from VERSION/stamp")
-    lock = tomllib.loads((root / "Cargo.lock").read_text())
+    lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
     for name in WORKSPACE_PACKAGES:
         versions = [p["version"] for p in lock["package"] if p["name"] == name]
         if versions != [version]:
             raise ValueError(f"Cargo.lock {name} differs from VERSION/stamp")
-    xcode = (root / "apps/apple/project.yml").read_text()
+    xcode = (root / "apps/apple/project.yml").read_text(encoding="utf-8")
     if re.findall(r'MARKETING_VERSION: "([^"]+)"', xcode) != [base, base]:
         raise ValueError("Apple marketing versions differ from VERSION")
     if re.findall(r'CURRENT_PROJECT_VERSION: "([^"]+)"', xcode) != [str(build), str(build)]:
         raise ValueError("Apple build numbers differ from expected build")
-    gradle = (root / "apps/android/app/build.gradle.kts").read_text()
+    gradle = (root / "apps/android/app/build.gradle.kts").read_text(encoding="utf-8")
     if re.findall(r'versionName = "([^"]+)"', gradle) != [version]:
         raise ValueError("Android version differs from VERSION/stamp")
     if re.findall(r'versionCode = (\d+)', gradle) != [str(build)]:
         raise ValueError("Android versionCode differs from expected build")
-    desktop = (root / "scripts/build-desktop.sh").read_text()
+    desktop = (root / "scripts/build-desktop.sh").read_text(encoding="utf-8")
     for key, expected in (("CFBundleShortVersionString", base), ("CFBundleVersion", str(build))):
         actual = re.findall(rf"<key>{key}</key>\s*<string>([^<]+)</string>", desktop)
         if actual != [expected]:
@@ -156,7 +156,7 @@ def main() -> None:
         match = SEMVER.fullmatch(args.version)
         if not match or any(int(part) > 65535 for part in match.groups()):
             raise ValueError("Version must be numeric X.Y.Z, without leading zeros")
-        (ROOT / "VERSION").write_text(args.version + "\n")
+        (ROOT / "VERSION").write_text(args.version + "\n", encoding="utf-8")
         (ROOT / "release-version.json").unlink(missing_ok=True)
         sync(args.version)
         check()
@@ -164,7 +164,7 @@ def main() -> None:
         metadata = describe(args.channel, args.build, args.sha, args.date)
         if args.command == "stamp":
             sync(metadata["version"], args.build, metadata["base_version"])
-            (ROOT / "release-version.json").write_text(json.dumps(metadata, indent=2) + "\n")
+            (ROOT / "release-version.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
             check()
         if args.github_output:
             output = os.environ.get("GITHUB_OUTPUT")

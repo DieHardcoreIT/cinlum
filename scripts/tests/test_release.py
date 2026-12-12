@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -82,6 +83,26 @@ class VersionGateTests(unittest.TestCase):
             (self.root / "VERSION").write_text(invalid)
             with self.assertRaises(ValueError):
                 version.base_version(self.root)
+
+    def test_version_bump_preserves_utf8_with_windows_text_defaults(self):
+        cargo = self.root / "Cargo.toml"
+        marker = "# UTF-8: Māori — 日本語\n"
+        cargo.write_text(cargo.read_text(encoding="utf-8") + marker, encoding="utf-8")
+        (self.root / "VERSION").write_text("3.1.0\n", encoding="utf-8")
+        read_text, write_text = Path.read_text, Path.write_text
+
+        def windows_read(path, *args, **kwargs):
+            kwargs.setdefault("encoding", "cp1252")
+            return read_text(path, *args, **kwargs)
+
+        def windows_write(path, data, *args, **kwargs):
+            kwargs.setdefault("encoding", "cp1252")
+            return write_text(path, data, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", windows_read), mock.patch.object(Path, "write_text", windows_write):
+            version.sync("3.1.0", root=self.root)
+            self.check()
+        self.assertIn(marker, cargo.read_text(encoding="utf-8"))
 
 
 class ReleaseCompletenessTests(unittest.TestCase):

@@ -86,7 +86,7 @@ def audit(inventory, query=request_batch):
 
 
 def main():
-    inventory = json.loads((ROOT / "licenses/android-dependencies.json").read_text())
+    inventory = json.loads((ROOT / "licenses/android-dependencies.json").read_text(encoding="utf-8"))
     findings = audit(inventory)
     affected = {coordinate: ids for coordinate, ids in findings.items() if ids}
     for coordinate, identifiers in sorted(affected.items()):

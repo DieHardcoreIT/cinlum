@@ -77,7 +77,7 @@ def standard_text(name, url):
 
 
 def generate(raw):
-    overrides = json.loads((ROOT / "licenses/android-overrides.json").read_text())
+    overrides = json.loads((ROOT / "licenses/android-overrides.json").read_text(encoding="utf-8"))
     generated = {}
     packages = []
     for package in sorted(raw, key=lambda p: (p["group"], p["name"], p["version"])):
@@ -152,7 +152,7 @@ def main():
         resolved = args.resolved or Path(temporary) / "resolved.json"
         if not args.resolved:
             resolve(resolved, args.write_locks)
-        generated, count = generate(json.loads(resolved.read_text()))
+        generated, count = generate(json.loads(resolved.read_text(encoding="utf-8")))
     if args.write:
         destination = ROOT / "licenses/android"
         if destination.exists():

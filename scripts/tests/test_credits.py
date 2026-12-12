@@ -2,8 +2,11 @@
 """Keep release credits independent of Cargo cache versus vendor layout."""
 
 import importlib.util
+import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +19,46 @@ SPEC.loader.exec_module(CREDITS)
 
 
 class CreditsSourceLayoutTests(unittest.TestCase):
+    def test_utf8_metadata_and_credit_files_under_windows_codepage_defaults(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            licenses = root / "licenses"
+            licenses.mkdir()
+            (licenses / "upstream-sources.json").write_bytes(b"[]\n")
+            (licenses / "credits-header.md").write_bytes("# Credits for \u0141ukasz\n".encode("utf-8"))
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            (root / "Cargo.lock").write_bytes(
+                ('version = 4\n\n[[package]]\nname = "example"\nversion = "1.0.0"\n'
+                 f'source = "{source}"\nchecksum = "' + "a" * 64 + '"\n').encode("utf-8")
+            )
+            dependency = root / "dependency"
+            dependency.mkdir()
+            (dependency / "LICENSE").write_bytes(b"MIT notice fixture\n")
+            package = {"id": "example@1.0.0", "name": "example", "version": "1.0.0",
+                       "license": "MIT", "source": source, "authors": ["\u0141ukasz"],
+                       "manifest_path": str(dependency / "Cargo.toml")}
+            payload = json.dumps({"workspace_members": [], "packages": [package]}, ensure_ascii=False).encode("utf-8")
+            original_output, original_open = subprocess.check_output, io.open
+
+            def metadata_output(args, **kwargs):
+                return original_output([sys.executable, "-c", "import sys; sys.stdout.buffer.write(" + repr(payload) + ")"], **kwargs)
+
+            def windows_text_open(file, mode="r", buffering=-1, encoding=None, *args, **kwargs):
+                if "b" not in mode and encoding in (None, "locale"):
+                    encoding = "cp1252"
+                return original_open(file, mode, buffering, encoding, *args, **kwargs)
+
+            with mock.patch.object(CREDITS, "ROOT", root), \
+                    mock.patch.object(CREDITS, "LICENSES", licenses), \
+                    mock.patch.object(CREDITS, "verify_static_inputs"), \
+                    mock.patch.object(subprocess, "_text_encoding", return_value="cp1252"), \
+                    mock.patch.object(subprocess, "check_output", side_effect=metadata_output), \
+                    mock.patch.object(io, "open", side_effect=windows_text_open):
+                generated, _ = CREDITS.generate()
+            inventory = json.loads(generated[Path("licenses/rust-dependencies.json")])
+            self.assertEqual(inventory["packages"][0]["authors"], ["\u0141ukasz"])
+            self.assertIn("\u0141ukasz", generated[Path("CREDITS.md")].decode("utf-8"))
+
     def test_lockfile_checksums_are_identical_with_and_without_vendor_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
